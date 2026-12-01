@@ -21,13 +21,14 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
     bool writing = !strcmp(method, "wb") || !strcmp(method, "w");
     if (!writing && strcmp(method, "rb") && strcmp(method, "r"))
         return result(g, 0, 0);
+    bool profile = !strcasecmp(filename, "Data\\User\\profile.pro") ||
+                   !strcasecmp(filename, "Data/User/profile.pro");
     char path[1024], temp[1056];
     FILE *file = NULL;
     void *memory = NULL;
     if (writing) {
         const char *eligible = !strcasecmp(filename, "language.cfg") ? "language.cfg" :
-            (!strcasecmp(filename, "Data\\User\\profile.pro") ||
-             !strcasecmp(filename, "Data/User/profile.pro")) ? "Data/User/profile.pro" : NULL;
+            profile ? "Data/User/profile.pro" : NULL;
         if (!eligible || !asset_path(g, eligible, path))
             return result(g, 0, 0);
         snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", path);
@@ -41,6 +42,11 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
         }
     } else {
         file = open_asset(g, filename);
+        if (FO_STEAM_EDITION && profile) {
+            fprintf(g->log, "Profile read at Present #%u: %s\n",
+                    g->presents, file ? "opened" : "not found");
+            fflush(g->log);
+        }
         if (!file)
             file = open_level_script(g, filename, !strcmp(method, "r"), &memory);
     }

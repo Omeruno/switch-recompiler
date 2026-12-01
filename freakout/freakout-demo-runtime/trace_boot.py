@@ -62,7 +62,7 @@ class Boot:
                  present_limit=1, archive_read_limit=0, compressed_upload_limit=0, buffer_upload_limit=0,
                  instruction_limit=20_000_000, frame_after_draw=False, drawn_frame_limit=1,
                  draw_after_worker=False, save_root=None, guest_memory=LOW_MEMORY,
-                 trace_blocks=True, trace_history=None, edition="demo"):
+                 trace_blocks=True, trace_history=None, edition="demo", isolated_saves=False):
         if not LOW_MEMORY <= guest_memory <= 0x40000000 or guest_memory % 4096:
             raise ValueError("guest memory must be page-aligned and between 128 MiB and 1 GiB")
         verified_edition = GAME_EDITIONS[edition]
@@ -71,6 +71,7 @@ class Boot:
         self.stop_at_winmain = stop_at_winmain
         self.assets = assets
         self.save_root = Path(save_root).resolve() if save_root else None
+        self.isolated_saves = isolated_saves
         self.probe_frame = probe_frame or probe_audio
         self.probe_d3d = probe_d3d or self.probe_frame
         self.probe_renderer = probe_renderer or self.probe_d3d
@@ -685,7 +686,7 @@ class Boot:
             file = None
             pending = None
             read_only = mode in ("r", "rb")
-            if read_only and (candidate is None or not candidate.is_file()):
+            if read_only and (candidate is None or (not self.isolated_saves and not candidate.is_file())):
                 candidate = self.asset_path(path)
             if candidate is not None and mode in ("r", "rb", "w", "wb", "a", "ab"):
                 try:

@@ -1,8 +1,10 @@
 """Generate native blocks, import bindings and DX9 shader bytecode."""
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -94,7 +96,8 @@ def trace_menu(boot, race, reload_profile=False):
         actions = {frame: event for frame, event in _KEYS.items() if frame <= 149 or frame in (263, 265)}
     if boot.edition == 'steam':
         actions = {frame + offset: (0x0d, 0x1c, offset == 0)
-                   for frame in (192, 220, 260, 300, 325, 350, 440, 470, 500)
+                   for frame in (192, 220, 260, 300, 325, 350, 440, 470, 500, 555, 585)
+                   if frame + 3 < boot.present_limit
                    for offset in (0, 3)}
     MenuInput(boot, MenuAudioTrace(boot), actions)
 
@@ -117,6 +120,25 @@ def trace_menu(boot, race, reload_profile=False):
                 break
     finally:
         boot.close_files()
+
+
+def trace_steam_saved_profile(payload, assets, profile):
+    with tempfile.TemporaryDirectory(prefix='freakout-profile-trace-') as scratch:
+        save = Path(scratch) / 'data/user/profile.pro'
+        save.parent.mkdir(parents=True)
+        shutil.copyfile(profile, save)
+        boot = Boot(*payload, edition='steam', stop_at_winmain=False, assets=assets,
+                    save_root=Path(scratch), isolated_saves=True, probe_audio=True,
+                    present_limit=610, frame_after_draw=True, drawn_frame_limit=4096,
+                    guest_memory=0x20000000, trace_history=16384)
+        trace_menu(boot, False)
+        if not boot.status.startswith('frame boundary:'):
+            raise RuntimeError(f'Steam saved-profile trace stopped at Present #{boot.d3d.present_count}: {boot.status}')
+        if not any(event[0] == 'open' and event[1].lower().endswith('profile.pro') and event[3]
+                   for event in boot.file_events):
+            raise RuntimeError('Steam saved-profile trace did not open the profile')
+        print(f'Steam saved-profile reference: reached Present #{boot.d3d.present_count}', flush=True)
+        return boot.block_sizes
 
 
 def main():
@@ -146,7 +168,7 @@ def main():
     assets = options.assets.resolve()
     with tempfile.TemporaryDirectory(prefix='freakout-trace-') as scratch:
         boot = Boot(*payload, edition=options.edition, stop_at_winmain=False, assets=assets,
-                    save_root=Path(scratch), probe_audio=True,
+                    save_root=Path(scratch), isolated_saves=steam, probe_audio=True,
                     present_limit=540 if steam and menu else 1220 if race else 270 if menu else 256 if draw else 12,
                     compressed_upload_limit=0 if menu or draw else 3,
                     frame_after_draw=menu or draw, drawn_frame_limit=4096 if menu else 1,
@@ -157,7 +179,15 @@ def main():
         generate_header(boot, payload, options.out)
         generate_shaders(assets, options.out)
         if menu:
-            trace_menu(boot, race)
+            profile = boot.asset_path('Data/User/profile.pro') if steam else None
+            if profile and profile.is_file():
+                with ProcessPoolExecutor(max_workers=1) as workers:
+                    saved_blocks = workers.submit(trace_steam_saved_profile, payload, assets, profile)
+                    trace_menu(boot, race)
+                    for address, length in saved_blocks.result().items():
+                        boot.block_sizes[address] = max(boot.block_sizes.get(address, 0), length)
+            else:
+                trace_menu(boot, race)
             if not steam and boot.status.startswith('frame boundary:') and (Path(scratch) / 'data/user/profile.pro').is_file():
                 reopened = Boot(*payload, stop_at_winmain=False, assets=assets, save_root=Path(scratch),
                                 probe_audio=True, present_limit=300, frame_after_draw=True,
