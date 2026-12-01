@@ -372,7 +372,7 @@ bool game_init(Game *game, const char *assets, FILE *log)
     }
     for (size_t i = 0; i < COUNT(modules); ++i)
         if (!load_image(game, &modules[i])) {
-            game->stop = "could not load exact Windows demo modules";
+            game->stop = "could not load the verified Windows modules";
             return false;
         }
     memcpy(game->imports, initial_imports, sizeof initial_imports);
@@ -391,12 +391,17 @@ bool game_init(Game *game, const char *assets, FILE *log)
     memcpy(game->low + COMMAND, "FreakOut.exe", sizeof "FreakOut.exe");
     memcpy(game->low + ARGV, &command, 4);
     memcpy(game->low + BSS + 0x402, ctype_table, sizeof ctype_table);
+    const uint32_t stream_flags[] = {1, 2, 6};
+    for (unsigned i = 0; i < COUNT(stream_flags); ++i) {
+        uint32_t fields[] = {stream_flags[i], i};
+        memcpy(game->low + CRT_IOB + i * CRT_FILE_SIZE + 12, fields, sizeof fields);
+    }
     game->heap.top = HEAP_START;
     game->heap.limit = RESOURCE_HEAP_START;
     game->resources.top = RESOURCE_HEAP_START;
     game->resources.limit = LOW_SIZE;
     game->cpu.esp = STACK;
-    game->cpu.eip = PE_ENTRY;
+    game->cpu.eip = FO_PE_ENTRY;
     game->random = 1;
     game->thread_count = 1;
     return true;
@@ -423,19 +428,25 @@ static bool next_constructor(Game *game)
     return true;
 }
 
+static bool skin_hook(uint32_t address)
+{
+    return FO_SKIN_DEFORM && (address == FO_SKIN_DEFORM || address == FO_SKIN_MATRICES);
+}
+
 bool game_step(Game *game)
 {
     game->recent[game->recent_count++ % COUNT(game->recent)] = game->cpu.eip;
-    if (game->cpu.eip == FO_SKIN_DEFORM || game->cpu.eip == FO_SKIN_MATRICES)
+    if (skin_hook(game->cpu.eip))
         skin_observe(game);
     // WinMain is recognized in the generated dispatcher once without skipping its body.
     uint32_t address = advance(game->low, game->runtime, &game->cpu);
-    if (!address || ((address == FO_SKIN_DEFORM || address == FO_SKIN_MATRICES) && has_block(address)))
+    if (!address || (skin_hook(address) && has_block(address)))
         return true;
-    if (address == GAME_ENTRY && !game->winmain && has_block(address)) {
+    if (address == FO_WINMAIN && !game->winmain && has_block(address)) {
         game->winmain = true;
         fprintf(game->log, "WinMain(%08x, %08x, %s, %u)\n",
                 arg(game, 0), arg(game, 1), guest_pointer(arg(game, 2)), arg(game, 3));
+        fflush(game->log);
         return true;
     }
     if (address == THREAD_RETURN) {

@@ -48,7 +48,8 @@ static bool root(Game *g, const char *name)
         return result(g, !adapter && (param == 21 || param == 22), 12);
     if (IS("EnumAdapterModes") || IS("GetAdapterDisplayMode")) {
         bool display = IS("GetAdapterDisplayMode");
-        uint32_t mode[] = {1024, 768, 60, display ? 22 : param};
+        uint32_t mode[] = {FO_ADAPTER_WIDTH, FO_ADAPTER_HEIGHT, FO_ADAPTER_REFRESH,
+                           display ? FO_ADAPTER_FORMAT : param};
         if (adapter || (!display && ((param != 21 && param != 22) || arg(g, 3))))
             return result(g, INVALID_CALL, display ? 12 : 20);
         memcpy(guest_pointer(display ? param : arg(g, 4)), mode, sizeof mode);

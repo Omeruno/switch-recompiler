@@ -296,7 +296,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
         sizes = {address: length for address, length in boot.block_sizes.items() if base <= address < end}
         if close_local_branches:
             close_short_branches(lifter, read_va, sizes, base, end)
-            if module is boot.pe:
+            if module is boot.pe and boot.edition == "demo":
                 add_input_blocks(lifter, read_va, sizes)
                 add_frontend_blocks(lifter, read_va, sizes)
                 add_profile_blocks(lifter, read_va, sizes)
@@ -333,10 +333,20 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
     runtime, count = re.subn(r"\(uintptr_t\)a\b", "guest_pointer(a)", runtime)
     if not count:
         raise RuntimeError("PCRecomp memory helpers changed")
+    width, height, refresh, format_id = GAME_EDITIONS[boot.edition].adapter_mode
+    skin_deform, skin_matrices = (0x6430f0, 0x5c777d) if boot.edition == "demo" else (0, 0)
+    pe_entry = boot.pe.OPTIONAL_HEADER.ImageBase + boot.pe.OPTIONAL_HEADER.AddressOfEntryPoint
     (out / "cpu.h").write_text(f"""#include <stdint.h>
 #define FO_GUEST_MEMORY 0x{native_memory:08x}u
-#define FO_SKIN_DEFORM 0x006430f0u
-#define FO_SKIN_MATRICES 0x005c777du
+#define FO_PE_ENTRY 0x{pe_entry:08x}u
+#define FO_WINMAIN 0x{boot.winmain_address:08x}u
+#define FO_STEAM_EDITION {int(boot.edition == "steam")}
+#define FO_ADAPTER_WIDTH {width}u
+#define FO_ADAPTER_HEIGHT {height}u
+#define FO_ADAPTER_REFRESH {refresh}u
+#define FO_ADAPTER_FORMAT {format_id}u
+#define FO_SKIN_DEFORM 0x{skin_deform:08x}u
+#define FO_SKIN_MATRICES 0x{skin_matrices:08x}u
 uint8_t *guest_pointer(uint32_t address);
 """ + runtime)
     entries = "\n".join(f"    {{ 0x{address:08x}u, L_{address:08X} }},"
@@ -356,7 +366,7 @@ static {index_type} game_index[{game_span}], runtime_index[{crt_span}];
     boundary = ""
     if not boot.stop_at_winmain:
         boundary = f"if (c->eip == 0x{boot.winmain_address:08x}u && !seen_winmain++) return c->eip;"
-    if not standalone:
+    if not standalone and skin_deform:
         boundary += "\n        if (count && (c->eip == FO_SKIN_DEFORM || c->eip == FO_SKIN_MATRICES)) return c->eip;"
     own_main = "int main(void) { return 0; }" if standalone else ""
     winmain_state = "static unsigned seen_winmain;" if not boot.stop_at_winmain else ""

@@ -1,4 +1,4 @@
-"""Compare a native startup log and PPM to the original x86 demo trace."""
+"""Compare a native startup log and PPM to the original x86 trace."""
 from pathlib import Path
 import argparse
 import json
@@ -32,8 +32,10 @@ def main():
     if args.frame is not None:
         magic, dimensions, limit, pixels = args.frame.read_bytes().split(b'\n', 3)
         width, height = map(int, dimensions.split())
-        if magic != b'P6' or limit != b'255' or (width, height) != (1024, 768) or len(pixels) != width * height * 3:
-            parser.error('invalid 1024x768 RGB framebuffer')
+        expected_width, expected_height = reference.get('backbuffer', (1024, 768))
+        if (magic != b'P6' or limit != b'255' or (width, height) != (expected_width, expected_height)
+                or len(pixels) != width * height * 3):
+            parser.error(f'invalid {expected_width}x{expected_height} RGB framebuffer')
         nonblack_pixels = sum(bool(r or g or b) for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
         if nonblack_pixels < width * height // 2:
             parser.error('expected the textured loading screen')

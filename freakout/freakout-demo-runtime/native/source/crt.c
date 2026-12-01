@@ -58,8 +58,8 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
                 g->pending_save[i] = pending;
                 g->save_path[i] = final;
             }
-            uint32_t handle = BSS + 0x1000 + 32 * i;
-            memset(guest_pointer(handle), 0, 32);
+            uint32_t handle = BSS + 0x1000 + CRT_FILE_SIZE * i;
+            memset(guest_pointer(handle), 0, CRT_FILE_SIZE);
             wr32(handle + 12, writing ? 2 : 1);
             g->files[i] = file;
             g->file_memory[i] = memory;
@@ -76,12 +76,18 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
     return result(g, 0, 0);
 }
 
+static unsigned file_index(const Game *g, uint32_t handle)
+{
+    uint32_t offset = handle - (BSS + 0x1000);
+    unsigned index = offset / CRT_FILE_SIZE;
+    return offset % CRT_FILE_SIZE || index >= MAX_FILES || !g->files[index] ? MAX_FILES : index;
+}
+
 static bool file_call(Game *g, const char *name, uint32_t arguments, uint32_t handle)
 {
-    uint32_t slot = handle - (BSS + 0x1000);
-    if (slot % 32 || slot / 32 >= MAX_FILES || !g->files[slot / 32])
+    unsigned slot = file_index(g, handle);
+    if (slot == MAX_FILES)
         return false;
-    slot /= 32;
     FILE *file = g->files[slot];
     const char *pending = g->pending_save[slot];
     if (!strcmp(name, "fclose")) {
@@ -166,7 +172,8 @@ static bool file_call(Game *g, const char *name, uint32_t arguments, uint32_t ha
     return result(g, read / size, 0);
 }
 
-static bool format(Game *g, uint32_t output, uint32_t pattern, uint32_t arguments)
+static bool format(Game *g, uint32_t output, uint32_t pattern, uint32_t arguments,
+                   FILE *stream, uint32_t guest_stream)
 {
     char data[4096];
     size_t offset = 0;
@@ -217,8 +224,13 @@ static bool format(Game *g, uint32_t output, uint32_t pattern, uint32_t argument
         offset += written;
     }
     data[offset] = 0;
-    if (!output) {
-        fputs(data, g->log);
+    if (stream) {
+        bool unbuffered = guest_stream == CRT_IOB + 2 * CRT_FILE_SIZE;
+        if (fwrite(data, 1, offset, stream) != offset || (unbuffered && fflush(stream))) {
+            if (guest_stream)
+                wr32(guest_stream + 12, rd32(guest_stream + 12) | 0x20);
+            return result(g, UINT32_MAX, 0);
+        }
         return result(g, offset, 0);
     }
     void *destination = game_bytes(g, output, offset + 1);
@@ -614,9 +626,21 @@ bool crt_dispatch(Game *g, const Import *call)
         return result(g, a, 0);
     }
     if (IS("printf"))
-        return format(g, 0, a, g->cpu.esp + 8);
+        return format(g, 0, a, g->cpu.esp + 8, g->log, 0);
+    if (IS("fprintf")) {
+        FILE *stream = NULL;
+        if (a == CRT_IOB + CRT_FILE_SIZE || a == CRT_IOB + 2 * CRT_FILE_SIZE)
+            stream = g->log;
+        else {
+            unsigned slot = file_index(g, a);
+            if (slot != MAX_FILES && g->pending_save[slot])
+                stream = g->files[slot];
+        }
+        return stream ? format(g, 0, arg(g, 1), g->cpu.esp + 12, stream, a)
+                      : result(g, UINT32_MAX, 0);
+    }
     if (IS("sprintf") || IS("vsprintf"))
-        return format(g, a, arg(g, 1), IS("vsprintf") ? arg(g, 2) : g->cpu.esp + 12);
+        return format(g, a, arg(g, 1), IS("vsprintf") ? arg(g, 2) : g->cpu.esp + 12, NULL, 0);
     return false;
     #undef IS
 }

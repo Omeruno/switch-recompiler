@@ -39,9 +39,8 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 TARGET := FreakOutNative
 BUILD		:=	build
-SOURCES		:=	source generated
+GENERATED	:=	generated
 DATA		:=	data
-INCLUDES	:=	generated ../switch
 #ROMFS	:=	romfs
 
 #---------------------------------------------------------------------------------
@@ -63,6 +62,15 @@ LIBS	:= -ldeko3d -lnx -lm
 APP_TITLE := FreakOut Native Demo
 APP_AUTHOR := FreakOut Port Project
 APP_VERSION := 1.1.0
+ifeq ($(EDITION),steam)
+TARGET := FreakOutSteamDiagnostic
+BUILD := build-steam
+GENERATED := generated-steam
+APP_TITLE := FreakOut Extreme Freeride (Steam diagnostic)
+APP_VERSION := 0.1.3
+endif
+SOURCES := source $(GENERATED)
+INCLUDES := $(GENERATED) ../switch
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

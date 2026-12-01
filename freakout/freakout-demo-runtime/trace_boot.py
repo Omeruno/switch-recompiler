@@ -35,7 +35,9 @@ GATE = 0x0FF000
 STACK = 0x00BE0000
 BSS = 0x00A00000
 GAME_ENTRY = 0x67DE70
-DATA_IMPORTS = {"_acmdln": BSS, "_adjust_fdiv": BSS + 4}
+CRT_IOB = BSS + 0x900
+CRT_FILE_SIZE = 32
+DATA_IMPORTS = {"_acmdln": BSS, "_adjust_fdiv": BSS + 4, "_iob": CRT_IOB}
 COMMAND = BSS + 0x100
 ARGV = BSS + 0x180
 HEAP_BASE = 0x01000000
@@ -64,6 +66,7 @@ class Boot:
         if not LOW_MEMORY <= guest_memory <= 0x40000000 or guest_memory % 4096:
             raise ValueError("guest memory must be page-aligned and between 128 MiB and 1 GiB")
         verified_edition = GAME_EDITIONS[edition]
+        self.edition = edition
         self.winmain_address = verified_edition.winmain
         self.stop_at_winmain = stop_at_winmain
         self.assets = assets
@@ -110,6 +113,10 @@ class Boot:
         self.put(0x0, 0xFFFFFFFF)
         self.put(BSS, COMMAND)
         self.put(ARGV, COMMAND)
+        for descriptor, flags in enumerate((1, 2, 6)):
+            stream = CRT_IOB + descriptor * CRT_FILE_SIZE
+            self.put(stream + 12, flags)
+            self.put(stream + 16, descriptor)
         self.cpu.reg_write(UC_X86_REG_ESP, STACK)
         self.apis = {}
         self.heap = GuestHeap(HEAP_BASE, guest_memory)
@@ -741,11 +748,17 @@ class Boot:
                     self.put(handle + 12, self.get(handle + 12) | 0x20)
             finish(written)
         elif name == "fprintf":
-            file = self.files.get(arg(0))
-            if file is None or not file.writable():
+            stream = arg(0)
+            file = self.files.get(stream)
+            console = stream in (CRT_IOB + CRT_FILE_SIZE, CRT_IOB + 2 * CRT_FILE_SIZE)
+            if not console and (file is None or not file.writable()):
                 finish(0xFFFFFFFF)
             else:
                 content = format_cdecl(self.c_string(arg(1)), stack + 12, cpu.mem_read, self.c_string)
+                if console:
+                    self.debug_messages.append(content.decode("ascii", "replace"))
+                    finish(len(content))
+                    return
                 try:
                     written = file.write(content)
                 except OSError:

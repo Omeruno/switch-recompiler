@@ -1,4 +1,4 @@
-"""Generate native blocks, import bindings and DX9 shader bytecode for the demo."""
+"""Generate native blocks, import bindings and DX9 shader bytecode."""
 import argparse
 import hashlib
 import json
@@ -10,7 +10,7 @@ HOME = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOME.parent))
 
 from lift_boot import emit
-from trace_boot import Boot, IMAGE_BASE, load_demo
+from trace_boot import Boot, GAME_EDITIONS, IMAGE_BASE, load_game_modules
 from d3d_probe import ROOT_METHODS, DEVICE_METHODS, SURFACE_METHODS, TEXTURE_METHODS, BUFFER_METHODS
 from input_probe import ROOT_METHODS as INPUT_ROOT, DEVICE_METHODS as INPUT_DEVICE
 from video_probe import CONTROL, EVENTS, GRAPH, POSITION, WINDOW
@@ -92,6 +92,9 @@ def trace_menu(boot, race, reload_profile=False):
     actions = _DESCENT_KEYS if race else _KEYS
     if reload_profile:
         actions = {frame: event for frame, event in _KEYS.items() if frame <= 149 or frame in (263, 265)}
+    if boot.edition == 'steam':
+        actions = {frame + offset: (0x0d, 0x1c, offset == 0)
+                   for frame in (192, 220, 260, 300, 325, 350) for offset in (0, 3)}
     MenuInput(boot, MenuAudioTrace(boot), actions)
 
     def retain_recent_events(probe, _present, _draws):
@@ -108,6 +111,9 @@ def trace_menu(boot, race, reload_profile=False):
             if boot.status != 'instruction limit':
                 break
             address = boot.cpu.reg_read(UC_X86_REG_EIP)
+            if not address:
+                boot.status = 'guest exited before the requested checkpoint'
+                break
     finally:
         boot.close_files()
 
@@ -117,21 +123,33 @@ def main():
     args.add_argument('exe', type=Path)
     args.add_argument('pcrecomp', type=Path)
     args.add_argument('assets', type=Path)
-    args.add_argument('--checkpoint', choices=('race', 'menu', 'draw', 'texture'), default='menu')
-    args.add_argument('--out', type=Path, default=HOME / 'generated')
+    args.add_argument('--edition', choices=GAME_EDITIONS, default='demo')
+    args.add_argument('--checkpoint', choices=('race', 'menu', 'startup', 'draw', 'texture'))
+    args.add_argument('--out', type=Path)
     options = args.parse_args()
+    steam = options.edition == 'steam'
+    checkpoint = options.checkpoint or ('startup' if steam else 'menu')
+    if steam and checkpoint not in ('startup', 'draw'):
+        args.error('Steam supports the startup and draw checkpoints')
+    if not steam and checkpoint == 'startup':
+        args.error('the startup checkpoint is specific to the Steam edition')
+    options.out = options.out or HOME / ('generated-steam' if steam else 'generated')
+    try:
+        payload = load_game_modules(options.exe, options.edition)
+    except (OSError, ValueError) as error:
+        args.error(str(error))
     options.out.mkdir(parents=True, exist_ok=True)
-    payload = load_demo(options.exe)
-    draw = options.checkpoint == 'draw'
-    race = options.checkpoint == 'race'
-    menu = options.checkpoint == 'menu' or race
+    draw = checkpoint == 'draw'
+    race = checkpoint == 'race'
+    menu = checkpoint in ('menu', 'startup') or race
     assets = options.assets.resolve()
     with tempfile.TemporaryDirectory(prefix='freakout-trace-') as scratch:
-        boot = Boot(*payload, stop_at_winmain=False, assets=assets, save_root=Path(scratch), probe_audio=True,
-                    present_limit=1220 if race else 270 if menu else 256 if draw else 12,
+        boot = Boot(*payload, edition=options.edition, stop_at_winmain=False, assets=assets,
+                    save_root=Path(scratch), probe_audio=True,
+                    present_limit=370 if steam and menu else 1220 if race else 270 if menu else 256 if draw else 12,
                     compressed_upload_limit=0 if menu or draw else 3,
                     frame_after_draw=menu or draw, drawn_frame_limit=4096 if menu else 1,
-                    draw_after_worker=menu,
+                    draw_after_worker=menu and not steam,
                     guest_memory=0x20000000 if menu else 0x08000000,
                     trace_history=16384 if menu else None,
                     instruction_limit=900_000_000 if draw else 88_000_000)
@@ -139,7 +157,7 @@ def main():
         generate_shaders(assets, options.out)
         if menu:
             trace_menu(boot, race)
-            if boot.status.startswith('frame boundary:') and (Path(scratch) / 'data/user/profile.pro').is_file():
+            if not steam and boot.status.startswith('frame boundary:') and (Path(scratch) / 'data/user/profile.pro').is_file():
                 reopened = Boot(*payload, stop_at_winmain=False, assets=assets, save_root=Path(scratch),
                                 probe_audio=True, present_limit=300, frame_after_draw=True,
                                 drawn_frame_limit=4096, guest_memory=0x20000000, trace_history=16384)
@@ -158,14 +176,15 @@ def main():
         raise RuntimeError(f'x86 startup did not reach the checkpoint: {boot.status}')
     reference = {'status': boot.status, 'draws': boot.d3d.draw_count,
                  'threads': boot.thread.log, 'presents': boot.d3d.present_count, 'imports': call_count,
+                 'backbuffer': boot.d3d.device_parameters[:2],
                  'api_counts': dict(boot.api_calls), 'bytes_read': boot.file_bytes,
                  'archive_reads': boot.file_reads, 'uploads': boot.d3d.uploads,
                  'd3d_api_counts': {key: value for key, value in boot.api_calls.items() if key.startswith('IDirect3D')},
                  'draw_events': [event for event in boot.d3d.events if event[0] in ('draw', 'geometry')],
                  'clear': [event for event in boot.d3d.events if event[0] == 'Clear']}
     (options.out / 'reference.json').write_text(json.dumps(reference, indent=2) + '\n')
-    emit(boot, options.pcrecomp.resolve(), options.out, standalone=False, close_local_branches=menu,
-         native_memory=0x0c000000 if menu else 0x08000000)
+    emit(boot, options.pcrecomp.resolve(), options.out, standalone=False, close_local_branches=menu or steam,
+         native_memory=0x0c000000 if menu or steam else 0x08000000)
 
 
 if __name__ == '__main__':

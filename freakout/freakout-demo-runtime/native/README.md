@@ -1,5 +1,22 @@
 # FreakOut Native Demo 1.1.0
 
+## Диагностическая сборка Steam
+
+Из каталога `freakout-demo-runtime`:
+
+```sh
+python native/generate.py /path/to/steam/FreakOut.exe /path/to/pcrecomp /path/to/steam --edition steam
+python native/generate_gpu.py /path/to/steam native/generated-steam/gpu_shaders.inc
+make -C native EDITION=steam
+```
+
+`FreakOutSteamDiagnostic.nro` использует проверенные модули Steam и читает ресурсы из
+`switch/FreakOutNative/FreakOut Extreme Freeride/` или `switch/FreakOutSteam/`.
+Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.3.log`. Удержание L при
+старте выбирает CPU для сравнения с deko3d. Покрытие рекомпиляции этой сборки
+собрано по первым 370 кадрам хостовой трассы. Оно предназначено для проверки
+запуска и переходов интерфейса.
+
 Нативный рантайм выполняет заранее перекомпилированный код Windows-демо. В тесте на Linux оригинальная игра прошла Loading и отрисовала экран выбора языка на кадре №142. После подтверждения оригинальная игра перешла на экран «Please Press Enter to Continue», его кадр снят на №166. Второе подтверждение запустило загрузку 3D-ресурсов и открыло экран Create New Profile на кадре №286. Из рабочего набора D3D9 используются игровые текстуры, вершины, индексы и команды отрисовки. Вступительные ролики пропускаются.
 
 Код выбора языка теперь включает английский, немецкий, итальянский, французский и испанский варианты. В тесте каждый язык открыл локализованный экран создания профиля. Нажатие кнопок при второй загрузке проходит через оригинальный обработчик экрана Loading.

@@ -1,6 +1,8 @@
 # Сборка Switch
 build/
 build-host/
+build-steam/
+generated-steam/
 *.elf
 *.nro
 *.nacp

@@ -4,6 +4,8 @@
 #include <time.h>
 #ifdef __SWITCH__
 #include <switch.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "freakout_pad_nx.h"
 #include "gpu.h"
 #endif
@@ -36,6 +38,7 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     g->gpu_requested = use_gpu;
     unsigned progress = 0;
     uint64_t sample_start = native_now_ns(), sample_render = 0, last_frame = sample_start;
+    uint64_t audio_ns = 0, presentation_ns = 0;
     uint64_t frame_ns[30];
     unsigned over_budget = 0;
     while (!limit || g->presents < limit) {
@@ -48,13 +51,17 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             break;
         if (g->presents != before) {
             progress = 0;
+            uint64_t audio_start = native_now_ns();
             audio_frame(g);
+            uint64_t presentation_start = native_now_ns();
+            audio_ns += presentation_start - audio_start;
             if (on_frame && !on_frame(g, data)) {
                 if (!g->stop)
                     g->stop = "stopped by user";
                 break;
             }
             uint64_t now = native_now_ns();
+            presentation_ns += now - presentation_start;
             unsigned frame = (g->presents - 1) % 30;
             frame_ns[frame] = now - last_frame;
             over_budget += frame_ns[frame] > 33333334;
@@ -67,14 +74,18 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                 height = gpu_output_height(g);
 #endif
                 fprintf(log, "Performance at Present #%u: %.1f ms/frame, %.1f ms CPU %s, %ux%u, "
-                        "p95 %.1f ms, max %.1f ms, %u/30 above 33.3 ms\n",
+                        "p95 %.1f ms, max %.1f ms, %u/30 above 33.3 ms, "
+                        "%.1f ms audio, %.1f ms present callback\n",
                         g->presents, (now - sample_start) / 30000000.0,
                         (g->render_ns - sample_render) / 30000000.0, g->gpu ? "render setup" : "raster",
-                        width, height, frame_ns[28] / 1e6, frame_ns[29] / 1e6, over_budget);
+                        width, height, frame_ns[28] / 1e6, frame_ns[29] / 1e6, over_budget,
+                        audio_ns / 30000000.0, presentation_ns / 30000000.0);
                 fflush(log);
                 sample_start = now;
                 sample_render = g->render_ns;
                 over_budget = 0;
+                audio_ns = 0;
+                presentation_ns = 0;
             }
         } else if (++progress >= 2000000) {
             g->stop = "no Present within the dispatch budget";
@@ -90,8 +101,17 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 }
 
 #ifdef __SWITCH__
-#define DEMO_PATH "sdmc:/switch/FreakOutNative/demo"
-#define LOG_PATH "sdmc:/switch/FreakOutNative/boot.log"
+#if FO_STEAM_EDITION
+#define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
+#define LOG_DIR "sdmc:/switch/FreakOutSteam"
+#define BUILD_NAME "FreakOut Steam 0.1.3 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.3.log"
+#else
+#define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
+#define LOG_DIR "sdmc:/switch/FreakOutNative"
+#define BUILD_NAME "FreakOut 1.1.0"
+#define LOG_PATH LOG_DIR "/boot.log"
+#endif
 
 typedef struct {
     PadState pad;
@@ -105,6 +125,13 @@ static bool poll_switch(Game *game, void *data)
     if (!appletMainLoop())
         return false;
     padUpdate(&out->pad);
+#if FO_STEAM_EDITION
+    if (padGetButtonsDown(&out->pad) & HidNpadButton_A) {
+        fprintf(game->log, "Confirm pressed at Present #%u, guest PC %08x\n",
+                game->presents, game->cpu.eip);
+        fflush(game->log);
+    }
+#endif
     FoXboxPad xbox = fo_nx_pad(&out->pad);
     if ((xbox.buttons & (FO_XBOX_BACK | FO_XBOX_START)) == (FO_XBOX_BACK | FO_XBOX_START))
         return false;
@@ -161,16 +188,30 @@ int main(void)
     padUpdate(&out.pad);
     bool use_gpu = !(padGetButtons(&out.pad) & HidNpadButton_L);
     puts("FreakOut Extreme Freeride - ARM64");
-    puts("Starting the recompiled Windows demo.");
+    puts(BUILD_NAME);
     if (use_gpu)
         puts("Starting the deko3d 720p renderer.");
     consoleUpdate(NULL);
+    const char *assets = ASSET_PATH;
+#if FO_STEAM_EDITION
+    if (access(ASSET_PATH "/FreakOut.exe", R_OK) && !access(LOG_DIR "/FreakOut.exe", R_OK))
+        assets = LOG_DIR;
+#endif
+    mkdir(LOG_DIR, 0777);
     FILE *log = fopen(LOG_PATH, "w");
     Game *game = calloc(1, sizeof *game);
     if (game) {
-        if (log)
-            fprintf(log, "FreakOut 1.1.0 startup renderer: %s\n", use_gpu ? "deko3d" : "CPU");
-        run(game, DEMO_PATH, log ? log : stdout, 0, present_switch, poll_switch, &out, 2, use_gpu);
+        if (log) {
+            fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\n",
+                    use_gpu ? "deko3d" : "CPU", assets);
+            fflush(log);
+        }
+        bool passed = run(game, assets, log ? log : stdout, 0, present_switch, poll_switch, &out, 2, use_gpu);
+        if (!passed && log) {
+            fprintf(log, "Stopped at Present #%u: %s\n", game->presents,
+                    game->stop ? game->stop : "no rendered frame");
+            fflush(log);
+        }
         gpu_close(game);
         game_close(game);
     }
@@ -184,7 +225,7 @@ int main(void)
     if (game && game->stop)
         printf("%s\n", game->stop);
     free(game);
-    puts("Details: /switch/FreakOutNative/boot.log");
+    puts("Details: " LOG_PATH);
     puts("Press + to exit.");
     while (appletMainLoop()) {
         padUpdate(&out.pad);
