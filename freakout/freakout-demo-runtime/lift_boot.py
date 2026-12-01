@@ -279,6 +279,19 @@ def add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches=None
             raise RuntimeError(f"unterminated FreakOut block at {address:#x}")
 
 
+def add_steam_resource_blocks(lifter, read_va, sizes):
+    # Resource enumeration can take either comparison path depending on the file order.
+    selector = 0x4d75a7
+    alternate = 0x4d75e8
+    if selector not in sizes:
+        return
+    if read_va(selector, 4) != b"\x85\xc0\x74\x3d":
+        raise RuntimeError("unrecognized Steam resource comparison")
+    loop = 0x4d7527
+    add_verified_blocks(lifter, read_va, sizes, [loop, alternate],
+                        [(loop, 0x4d7530), (alternate, 0x4d7626)])
+
+
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY):
     sys.path.insert(0, str(upstream / "tools/lift"))
     from lift32_cpu import Lifter
@@ -302,6 +315,8 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 add_profile_blocks(lifter, read_va, sizes)
                 add_race_blocks(lifter, read_va, sizes)
                 add_audio_blocks(lifter, read_va, sizes)
+            elif module is boot.pe and boot.edition == "steam":
+                add_steam_resource_blocks(lifter, read_va, sizes)
         for address, length in sorted(sizes.items()):
             if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):
                 continue
