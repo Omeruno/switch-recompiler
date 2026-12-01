@@ -104,8 +104,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
-#define BUILD_NAME "FreakOut Steam 0.1.3 diagnostic"
-#define LOG_PATH LOG_DIR "/diagnostic-0.1.3.log"
+#define BUILD_NAME "FreakOut Steam 0.1.4 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.4.log"
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"
@@ -126,9 +126,10 @@ static bool poll_switch(Game *game, void *data)
         return false;
     padUpdate(&out->pad);
 #if FO_STEAM_EDITION
-    if (padGetButtonsDown(&out->pad) & HidNpadButton_A) {
-        fprintf(game->log, "Confirm pressed at Present #%u, guest PC %08x\n",
-                game->presents, game->cpu.eip);
+    uint64_t pressed = padGetButtonsDown(&out->pad);
+    if (pressed) {
+        fprintf(game->log, "Pad down %016llx at Present #%u, guest PC %08x\n",
+                (unsigned long long)pressed, game->presents, game->cpu.eip);
         fflush(game->log);
     }
 #endif

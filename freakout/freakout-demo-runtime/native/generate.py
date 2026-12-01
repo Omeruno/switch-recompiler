@@ -94,7 +94,8 @@ def trace_menu(boot, race, reload_profile=False):
         actions = {frame: event for frame, event in _KEYS.items() if frame <= 149 or frame in (263, 265)}
     if boot.edition == 'steam':
         actions = {frame + offset: (0x0d, 0x1c, offset == 0)
-                   for frame in (192, 220, 260, 300, 325, 350) for offset in (0, 3)}
+                   for frame in (192, 220, 260, 300, 325, 350, 440, 470, 500)
+                   for offset in (0, 3)}
     MenuInput(boot, MenuAudioTrace(boot), actions)
 
     def retain_recent_events(probe, _present, _draws):
@@ -146,7 +147,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='freakout-trace-') as scratch:
         boot = Boot(*payload, edition=options.edition, stop_at_winmain=False, assets=assets,
                     save_root=Path(scratch), probe_audio=True,
-                    present_limit=370 if steam and menu else 1220 if race else 270 if menu else 256 if draw else 12,
+                    present_limit=540 if steam and menu else 1220 if race else 270 if menu else 256 if draw else 12,
                     compressed_upload_limit=0 if menu or draw else 3,
                     frame_after_draw=menu or draw, drawn_frame_limit=4096 if menu else 1,
                     draw_after_worker=menu and not steam,
