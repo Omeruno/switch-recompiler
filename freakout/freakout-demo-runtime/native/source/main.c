@@ -104,8 +104,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
-#define BUILD_NAME "FreakOut Steam 0.1.5 diagnostic"
-#define LOG_PATH LOG_DIR "/diagnostic-0.1.5.log"
+#define BUILD_NAME "FreakOut Steam 0.1.6 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.6.log"
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"

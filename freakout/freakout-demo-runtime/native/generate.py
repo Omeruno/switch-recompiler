@@ -88,7 +88,7 @@ def generate_shaders(assets, out):
                                                *catalog, '};')) + '\n', encoding='ascii')
 
 
-def trace_menu(boot, race, reload_profile=False):
+def trace_menu(boot, race, reload_profile=False, navigate_steam_menu=False):
     if race or reload_profile:
         boot.d3d.vtables = {}
     actions = _DESCENT_KEYS if race else _KEYS
@@ -99,6 +99,12 @@ def trace_menu(boot, race, reload_profile=False):
                    for frame in (192, 220, 260, 300, 325, 350, 440, 470, 500, 555, 585)
                    if frame + 3 < boot.present_limit
                    for offset in (0, 3)}
+        if navigate_steam_menu:
+            for frame, vk, scan in ((611, 0x25, 0xcb), (621, 0x27, 0xcd),
+                                    (631, 0x28, 0xd0), (641, 0x26, 0xc8),
+                                    (651, 0x1b, 0x01)):
+                actions[frame] = (vk, scan, True)
+                actions[frame + 3] = (vk, scan, False)
     MenuInput(boot, MenuAudioTrace(boot), actions)
 
     def retain_recent_events(probe, _present, _draws):
@@ -129,9 +135,9 @@ def trace_steam_saved_profile(payload, assets, profile):
         shutil.copyfile(profile, save)
         boot = Boot(*payload, edition='steam', stop_at_winmain=False, assets=assets,
                     save_root=Path(scratch), isolated_saves=True, probe_audio=True,
-                    present_limit=610, frame_after_draw=True, drawn_frame_limit=4096,
+                    present_limit=665, frame_after_draw=True, drawn_frame_limit=4096,
                     guest_memory=0x20000000, trace_history=16384)
-        trace_menu(boot, False)
+        trace_menu(boot, False, navigate_steam_menu=True)
         if not boot.status.startswith('frame boundary:'):
             raise RuntimeError(f'Steam saved-profile trace stopped at Present #{boot.d3d.present_count}: {boot.status}')
         if not any(event[0] == 'open' and event[1].lower().endswith('profile.pro') and event[3]

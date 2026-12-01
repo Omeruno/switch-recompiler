@@ -58,19 +58,31 @@ def close_short_branches(lifter, read_va, sizes, base, end):
                 return True
         return False
 
-    for address, length in list(sizes.items()):
+    covered = {}
+    branches = []
+    for address, length in sizes.items():
         inspected = list(lifter.md.disasm(read_va(address, length), address))
         if not inspected:
             continue
+        if inspected[-1].address + inspected[-1].size == address + length:
+            for instruction in inspected[1:]:
+                suffix = address + length - instruction.address
+                covered[instruction.address] = max(covered.get(instruction.address, 0), suffix)
         last = inspected[-1]
         if not last.mnemonic.startswith('j') or not last.op_str.startswith('0x'):
             continue
         targets = [int(last.op_str, 16)]
         if last.mnemonic != 'jmp':
             targets.append(last.address + last.size)
-        for target in targets:
+        branches.extend((target, last.address) for target in targets)
+
+    for target, origin in branches:
+        if target not in sizes and target in covered:
+            # A different control-flow path can enter on an instruction inside a traced block.
+            sizes[target] = covered[target]
+        else:
             pending = {}
-            if follow(target, last.address, 2, pending):
+            if follow(target, origin, 2, pending):
                 sizes.update(pending)
 
 
@@ -292,6 +304,26 @@ def add_steam_resource_blocks(lifter, read_va, sizes):
                         [(loop, 0x4d7530), (alternate, 0x4d7626)])
 
 
+def add_steam_input_blocks(lifter, read_va, sizes):
+    entry, code_end = 0x440890, 0x440995
+    if entry not in sizes:
+        return
+    dispatches = {}
+    for selector, table, count, sib in ((0x4408d4, 0x440998, 6, 0x85),
+                                        (0x440920, 0x4409d0, 8, 0x8d)):
+        if read_va(selector, 7) != bytes((0xff, 0x24, sib)) + struct.pack("<I", table):
+            raise RuntimeError(f"unrecognized Steam menu input dispatch at {selector:#x}")
+        targets = struct.unpack(f"<{count}I", read_va(table, count * 4))
+        if any(not entry <= target < code_end for target in targets):
+            raise RuntimeError(f"invalid Steam menu input table at {table:#x}")
+        dispatches[selector] = targets
+    pending = [target for targets in dispatches.values() for target in targets]
+    collect_verified_edges(lifter, read_va, sizes, pending, [(entry, code_end)], dispatches)
+    # Both directions scan disabled categories before updating the selection.
+    ranges = [(0x4cb870, 0x4cba39), (0x4cba40, 0x4cbbe5)]
+    collect_verified_edges(lifter, read_va, sizes, [], ranges, {})
+
+
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY):
     sys.path.insert(0, str(upstream / "tools/lift"))
     from lift32_cpu import Lifter
@@ -317,6 +349,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 add_audio_blocks(lifter, read_va, sizes)
             elif module is boot.pe and boot.edition == "steam":
                 add_steam_resource_blocks(lifter, read_va, sizes)
+                add_steam_input_blocks(lifter, read_va, sizes)
         for address, length in sorted(sizes.items()):
             if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):
                 continue
@@ -349,7 +382,10 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
     if not count:
         raise RuntimeError("PCRecomp memory helpers changed")
     width, height, refresh, format_id = GAME_EDITIONS[boot.edition].adapter_mode
-    skin_deform, skin_matrices = (0x6430f0, 0x5c777d) if boot.edition == "demo" else (0, 0)
+    if boot.edition == "steam":
+        skin_deform, skin_matrices, skin_vtable = 0x644da0, 0x5c9161, 0x6b9f28
+    else:
+        skin_deform, skin_matrices, skin_vtable = 0x6430f0, 0x5c777d, 0x6b7f50
     pe_entry = boot.pe.OPTIONAL_HEADER.ImageBase + boot.pe.OPTIONAL_HEADER.AddressOfEntryPoint
     (out / "cpu.h").write_text(f"""#include <stdint.h>
 #define FO_GUEST_MEMORY 0x{native_memory:08x}u
@@ -362,6 +398,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
 #define FO_ADAPTER_FORMAT {format_id}u
 #define FO_SKIN_DEFORM 0x{skin_deform:08x}u
 #define FO_SKIN_MATRICES 0x{skin_matrices:08x}u
+#define FO_SKIN_VTABLE 0x{skin_vtable:08x}u
 uint8_t *guest_pointer(uint32_t address);
 """ + runtime)
     entries = "\n".join(f"    {{ 0x{address:08x}u, L_{address:08X} }},"

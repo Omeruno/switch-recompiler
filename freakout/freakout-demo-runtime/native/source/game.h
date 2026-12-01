@@ -129,7 +129,7 @@ typedef struct {
     uint32_t declaration, vertex_shader, pixel_shader;
     uint32_t vertex_constants[256][4], pixel_constants[32][4];
     unsigned deformed_frame, deformed_count, software_skin_draw;
-    uint32_t deformed_skins[64];
+    uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
     uint32_t clear, raster[256], samplers[16][16], stages[8][64], transforms[257][16], viewport[6];
     uint32_t stream, stream_offset, stride, indices, fvf, texture_slots[16];
