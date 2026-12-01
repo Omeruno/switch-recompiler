@@ -64,6 +64,7 @@ class Boot:
         if not LOW_MEMORY <= guest_memory <= 0x40000000 or guest_memory % 4096:
             raise ValueError("guest memory must be page-aligned and between 128 MiB and 1 GiB")
         verified_edition = GAME_EDITIONS[edition]
+        self.winmain_address = verified_edition.winmain
         self.stop_at_winmain = stop_at_winmain
         self.assets = assets
         self.save_root = Path(save_root).resolve() if save_root else None
@@ -152,8 +153,8 @@ class Boot:
         self.bind(self.pe)
         self.bind(self.cpp)
         self.cpu.hook_add(UC_HOOK_CODE, self.host_call, begin=GATE, end=API_LIMIT - 1)
-        winmain = verified_edition.winmain
-        self.cpu.hook_add(UC_HOOK_CODE, self.game_entry, begin=winmain, end=winmain)
+        self.cpu.hook_add(UC_HOOK_CODE, self.game_entry,
+                          begin=self.winmain_address, end=self.winmain_address)
         if trace_blocks:
             self.cpu.hook_add(UC_HOOK_BLOCK, self.block)
 

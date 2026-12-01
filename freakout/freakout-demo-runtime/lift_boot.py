@@ -1,4 +1,4 @@
-"""Lift the executed startup blocks from the demo and its CRT modules."""
+"""Lift executed Windows startup blocks and compare x86 with ARM64."""
 import re
 import struct
 import sys
@@ -6,7 +6,7 @@ from pathlib import Path
 
 from window_probe import WINDOW_RETURN
 from thread_probe import THREAD_RETURN
-from trace_boot import GAME_ENTRY, GATE, IMAGE_BASE, LOW_MEMORY, Boot
+from trace_boot import GAME_EDITIONS, GATE, IMAGE_BASE, LOW_MEMORY, Boot, load_game_modules
 
 LOW_SIZE = LOW_MEMORY
 RUNTIME_BASE = 0x7C340000
@@ -289,7 +289,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
         end = base + module.OPTIONAL_HEADER.SizeOfImage
         def read_va(address, count):
             return module.get_data(address - base, count)
-        lifter = Lifter("demo", module.OPTIONAL_HEADER.SizeOfImage, read_va)
+        lifter = Lifter("freakout", module.OPTIONAL_HEADER.SizeOfImage, read_va)
         lifter.reloc_vas = set()
         for relocation in module.DIRECTORY_ENTRY_BASERELOC:
             lifter.reloc_vas.update(base + e.rva for e in relocation.entries if e.type == 3)
@@ -303,7 +303,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 add_race_blocks(lifter, read_va, sizes)
                 add_audio_blocks(lifter, read_va, sizes)
         for address, length in sorted(sizes.items()):
-            if not base <= address < end or (address == GAME_ENTRY and boot.stop_at_winmain):
+            if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):
                 continue
             instructions = list(lifter.md.disasm(read_va(address, length), address))
             if sum(ins.size for ins in instructions) != length:
@@ -355,7 +355,7 @@ static {index_type} game_index[{game_span}], runtime_index[{crt_span}];
 """
     boundary = ""
     if not boot.stop_at_winmain:
-        boundary = f"if (c->eip == 0x{GAME_ENTRY:08x}u && !seen_winmain++) return c->eip;"
+        boundary = f"if (c->eip == 0x{boot.winmain_address:08x}u && !seen_winmain++) return c->eip;"
     if not standalone:
         boundary += "\n        if (count && (c->eip == FO_SKIN_DEFORM || c->eip == FO_SKIN_MATRICES)) return c->eip;"
     own_main = "int main(void) { return 0; }" if standalone else ""
@@ -537,7 +537,10 @@ class Guest:
         self.stopped = True
 
 
-def compare_arm(executable, cpp, crt, elf, expected, *, assets=None, into_game=False, probe_renderer=False, probe_d3d=False, probe_frame=False, probe_audio=False, present_limit=1, archive_read_limit=0, compressed_upload_limit=0, buffer_upload_limit=0, frame_after_draw=False, drawn_frame_limit=1, draw_after_worker=False):
+def compare_arm(executable, cpp, crt, elf, expected, *, assets=None, into_game=False,
+                probe_renderer=False, probe_d3d=False, probe_frame=False, probe_audio=False,
+                present_limit=1, archive_read_limit=0, compressed_upload_limit=0, buffer_upload_limit=0,
+                frame_after_draw=False, drawn_frame_limit=1, draw_after_worker=False, edition="demo"):
     from unicorn.arm64_const import (UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0,
                                     UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X30)
     from unicorn.x86_const import UC_X86_REG_EIP, UC_X86_REG_ESP
@@ -547,7 +550,7 @@ def compare_arm(executable, cpp, crt, elf, expected, *, assets=None, into_game=F
     arm.mem_map(NATIVE_CPU, NATIVE_CPU_PAGE)
     arm.mem_map(NATIVE_STACK - 0x10000, 0x10000)
     arm.mem_map(RETURN, 0x1000)
-    boot = Boot(executable, cpp, crt, stop_at_winmain=not into_game, assets=assets,
+    boot = Boot(executable, cpp, crt, edition=edition, stop_at_winmain=not into_game, assets=assets,
                 probe_renderer=probe_renderer, probe_d3d=probe_d3d, probe_frame=probe_frame, probe_audio=probe_audio, present_limit=present_limit, archive_read_limit=archive_read_limit, compressed_upload_limit=compressed_upload_limit, buffer_upload_limit=buffer_upload_limit, frame_after_draw=frame_after_draw, drawn_frame_limit=drawn_frame_limit, draw_after_worker=draw_after_worker)
     arm.mem_write(NATIVE_LOW, bytes(boot.cpu.mem_read(0, LOW_SIZE)))
     for module in (boot.crt, boot.cpp):
@@ -595,7 +598,7 @@ def compare_arm(executable, cpp, crt, elf, expected, *, assets=None, into_game=F
         address = arm.reg_read(UC_ARM64_REG_X0)
         if address == 0:
             continue
-        if address == GAME_ENTRY:
+        if address == boot.winmain_address:
             boot.game_entry(guest, address, 0, None)
             if guest.stopped:
                 verify()
@@ -623,11 +626,11 @@ def compare_arm(executable, cpp, crt, elf, expected, *, assets=None, into_game=F
 def main():
     import argparse
     import subprocess
-    from trace_boot import load_demo
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("pcrecomp", type=Path)
     parser.add_argument("zig", type=Path)
+    parser.add_argument("--edition", choices=GAME_EDITIONS, default="demo")
     parser.add_argument("--output", type=Path, default=Path("build"))
     parser.add_argument("--into-game", action="store_true")
     parser.add_argument("--assets", type=Path)
@@ -646,10 +649,13 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.present_limit <= 4096:
         parser.error("--present-limit must be between 1 and 4096")
-    payload = load_demo(args.exe)
+    try:
+        payload = load_game_modules(args.exe, args.edition)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     assets = args.assets.resolve() if args.assets else None
     into_game = args.into_game or args.probe_renderer or args.probe_d3d or args.probe_frame or args.probe_audio
-    original = Boot(*payload, stop_at_winmain=not into_game, assets=assets,
+    original = Boot(*payload, edition=args.edition, stop_at_winmain=not into_game, assets=assets,
                     probe_renderer=args.probe_renderer, probe_d3d=args.probe_d3d, probe_frame=args.probe_frame, probe_audio=args.probe_audio, present_limit=args.present_limit, archive_read_limit=args.archive_read_limit, compressed_upload_limit=args.compressed_upload_limit, buffer_upload_limit=args.buffer_upload_limit, frame_after_draw=args.frame_after_draw, drawn_frame_limit=args.drawn_frame_limit, draw_after_worker=args.after_worker)
     original.instruction_limit = args.instruction_limit
     expected = original.run()
@@ -661,7 +667,7 @@ def main():
     subprocess.run([str(args.zig), "cc", "-target", "aarch64-linux-musl", "-O1", "-fno-inline", "-Wno-parentheses-equality",
                     "-lc", "-lm", "-static", "-Wl,-e,advance",
                     str(args.output / "blocks.c"), "-o", str(elf)], check=True)
-    compare_arm(*payload, elf, expected, assets=assets, into_game=into_game,
+    compare_arm(*payload, elf, expected, edition=args.edition, assets=assets, into_game=into_game,
                 probe_renderer=args.probe_renderer, probe_d3d=args.probe_d3d, probe_frame=args.probe_frame, probe_audio=args.probe_audio, present_limit=args.present_limit, archive_read_limit=args.archive_read_limit, compressed_upload_limit=args.compressed_upload_limit, buffer_upload_limit=args.buffer_upload_limit, frame_after_draw=args.frame_after_draw, drawn_frame_limit=args.drawn_frame_limit, draw_after_worker=args.after_worker)
 
 
