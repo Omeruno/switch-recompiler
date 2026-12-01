@@ -1,4 +1,4 @@
-"""Trace the original Windows demo startup and catalogue its host API calls."""
+"""Trace FreakOut Windows startup and catalogue its host API calls."""
 import argparse
 import hashlib
 from fnmatch import fnmatchcase
@@ -10,9 +10,10 @@ import struct
 import time
 from collections import Counter, deque
 from pathlib import Path
+from typing import NamedTuple
 
 import pefile
-from d3d_probe import D3DProbe
+from d3d_probe import ADAPTER_MODE, D3DProbe
 from demo_archive import open_level_script
 from guest_heap import GuestHeap
 from guest_save import PendingSave
@@ -40,10 +41,29 @@ ARGV = BSS + 0x180
 HEAP_BASE = 0x01000000
 
 
+class GameEdition(NamedTuple):
+    executable_sha256: str
+    winmain: int
+    adapter_mode: tuple[int, int, int, int]
+
+
+GAME_EDITIONS = {
+    "demo": GameEdition(DEMO_HASH, GAME_ENTRY, ADAPTER_MODE),
+    "steam": GameEdition("4d38d6f2892443e289162638bf8bcca1e588209a091d19cb9f5f113a2a6c209c",
+                         0x67F990, (1920, 1080, 60, 22)),
+}
+
+
 class Boot:
-    def __init__(self, executable, cpp_runtime, c_runtime, stop_at_winmain=True, assets=None, probe_renderer=False, probe_d3d=False, probe_frame=False, probe_audio=False, present_limit=1, archive_read_limit=0, compressed_upload_limit=0, buffer_upload_limit=0, instruction_limit=20_000_000, frame_after_draw=False, drawn_frame_limit=1, draw_after_worker=False, save_root=None, guest_memory=LOW_MEMORY, trace_blocks=True, trace_history=None):
+    def __init__(self, executable, cpp_runtime, c_runtime, stop_at_winmain=True, assets=None,
+                 probe_renderer=False, probe_d3d=False, probe_frame=False, probe_audio=False,
+                 present_limit=1, archive_read_limit=0, compressed_upload_limit=0, buffer_upload_limit=0,
+                 instruction_limit=20_000_000, frame_after_draw=False, drawn_frame_limit=1,
+                 draw_after_worker=False, save_root=None, guest_memory=LOW_MEMORY,
+                 trace_blocks=True, trace_history=None, edition="demo"):
         if not LOW_MEMORY <= guest_memory <= 0x40000000 or guest_memory % 4096:
             raise ValueError("guest memory must be page-aligned and between 128 MiB and 1 GiB")
+        verified_edition = GAME_EDITIONS[edition]
         self.stop_at_winmain = stop_at_winmain
         self.assets = assets
         self.save_root = Path(save_root).resolve() if save_root else None
@@ -63,7 +83,7 @@ class Boot:
         self.message_loop = WindowProbe(self) if present_limit > 1 else None
         self.window_handles = {}
         self.window_proc = 0
-        self.d3d = D3DProbe(self) if self.probe_d3d else None
+        self.d3d = D3DProbe(self, verified_edition.adapter_mode) if self.probe_d3d else None
         self.files = {}
         self.pending_saves = {}
         self.write_failed = set()
@@ -132,7 +152,8 @@ class Boot:
         self.bind(self.pe)
         self.bind(self.cpp)
         self.cpu.hook_add(UC_HOOK_CODE, self.host_call, begin=GATE, end=API_LIMIT - 1)
-        self.cpu.hook_add(UC_HOOK_CODE, self.game_entry, begin=GAME_ENTRY, end=GAME_ENTRY)
+        winmain = verified_edition.winmain
+        self.cpu.hook_add(UC_HOOK_CODE, self.game_entry, begin=winmain, end=winmain)
         if trace_blocks:
             self.cpu.hook_add(UC_HOOK_BLOCK, self.block)
 
@@ -1010,6 +1031,8 @@ class Boot:
         start = IMAGE_BASE + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
         try:
             self.cpu.emu_start(start, 0, count=self.instruction_limit)
+            if self.status == "instruction limit" and self.cpu.reg_read(UC_X86_REG_EIP) == 0:
+                self.status = "guest exited before the requested checkpoint"
         except (UcError, ValueError, MemoryError) as error:
             self.status = f"{self.cpu.reg_read(UC_X86_REG_EIP):#x}: {error}"
         finally:
@@ -1029,6 +1052,8 @@ class Boot:
             "audio": self.audio.events if self.audio else [],
             "input": self.input.events if self.input else [],
             "messages": (self.message_loop.events, self.message_loop.idle_polls) if self.message_loop else None,
+            "present_count": self.d3d.present_count if self.d3d else 0,
+            "guest_eip": self.cpu.reg_read(UC_X86_REG_EIP),
             "import_sequence": list(self.api_sequence),
             "import_frames": list(self.api_frames),
             "status": self.status, "winmain_arguments": self.winmain, "imports": dict(self.api_calls),
@@ -1036,24 +1061,29 @@ class Boot:
         }
 
 
-def load_demo(path):
+def load_game_modules(path, edition):
     executable = path.read_bytes()
-    if hashlib.sha256(executable).hexdigest() != DEMO_HASH:
-        raise ValueError("expected the original Windows demo")
+    if hashlib.sha256(executable).hexdigest() != GAME_EDITIONS[edition].executable_sha256:
+        raise ValueError(f"FreakOut.exe does not match the supported Windows {edition} edition")
     runtime = path.with_name("msvcp71.dll")
     cpp = runtime.read_bytes()
     if hashlib.sha256(cpp).hexdigest() != "df96156f6a548fd6fe5672918de5ae4509d3c810a57bffd2a91de45a3ed5b23b":
-        raise ValueError("expected the demo's msvcp71.dll next to the executable")
+        raise ValueError("expected the verified msvcp71.dll next to the executable")
     crt = path.with_name("msvcr71.dll").read_bytes()
     if hashlib.sha256(crt).hexdigest() != "8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe":
-        raise ValueError("expected the demo's msvcr71.dll next to the executable")
+        raise ValueError("expected the verified msvcr71.dll next to the executable")
     return executable, cpp, crt
+
+
+def load_demo(path):
+    return load_game_modules(path, "demo")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--edition", choices=GAME_EDITIONS, default="demo")
     parser.add_argument("--into-game", action="store_true")
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--probe-renderer", action="store_true")
@@ -1069,16 +1099,43 @@ def main():
     parser.add_argument("--instruction-limit", type=int, default=20_000_000)
     parser.add_argument("--archive-read-limit", type=int, default=0)
     parser.add_argument("--present-limit", type=int, default=1)
+    parser.add_argument("--confirm-at", type=int, action="append", default=[], metavar="PRESENT",
+                        help="press Enter at this Present and release three Presents later, repeatable")
     parser.add_argument("--save-root", type=Path, help="allow profile and language writes under this directory")
     args = parser.parse_args()
     if not 1 <= args.present_limit <= 4096:
         parser.error("--present-limit must be between 1 and 4096")
-    report = Boot(*load_demo(args.exe), stop_at_winmain=not (args.into_game or args.probe_renderer or args.probe_d3d or args.probe_frame or args.probe_audio),
-                  assets=args.assets.resolve() if args.assets else None,
-                  probe_renderer=args.probe_renderer, probe_d3d=args.probe_d3d, probe_frame=args.probe_frame, probe_audio=args.probe_audio, present_limit=args.present_limit, archive_read_limit=args.archive_read_limit, compressed_upload_limit=args.compressed_upload_limit,
-                  buffer_upload_limit=args.buffer_upload_limit, instruction_limit=args.instruction_limit,
-                  frame_after_draw=args.frame_after_draw, drawn_frame_limit=args.drawn_frame_limit,
-                  draw_after_worker=args.after_worker, save_root=args.save_root).run()
+    confirm_frames = sorted(set(args.confirm_at))
+    for frame in confirm_frames:
+        if not 1 <= frame < args.present_limit - 3:
+            parser.error("--confirm-at requires at least four more Presents within --present-limit")
+    if any(right - left <= 3 for left, right in zip(confirm_frames, confirm_frames[1:])):
+        parser.error("--confirm-at events must be at least four Presents apart")
+    try:
+        modules = load_game_modules(args.exe, args.edition)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    probe_audio = args.probe_audio or bool(confirm_frames)
+    stop_at_winmain = not (args.into_game or args.probe_renderer or args.probe_d3d
+                          or args.probe_frame or probe_audio)
+    boot = Boot(*modules, edition=args.edition, stop_at_winmain=stop_at_winmain,
+                assets=args.assets.resolve() if args.assets else None,
+                probe_renderer=args.probe_renderer, probe_d3d=args.probe_d3d,
+                probe_frame=args.probe_frame, probe_audio=probe_audio, present_limit=args.present_limit,
+                archive_read_limit=args.archive_read_limit, compressed_upload_limit=args.compressed_upload_limit,
+                buffer_upload_limit=args.buffer_upload_limit, instruction_limit=args.instruction_limit,
+                frame_after_draw=args.frame_after_draw or bool(confirm_frames),
+                drawn_frame_limit=args.present_limit if confirm_frames else args.drawn_frame_limit,
+                draw_after_worker=args.after_worker, save_root=args.save_root,
+                trace_history=16384 if args.summary else None)
+    if confirm_frames:
+        from menu_audio_trace import MenuAudioTrace
+        from scene_demo import MenuInput
+
+        actions = {frame + offset: (0x0D, 0x1C, offset == 0)
+                   for frame in confirm_frames for offset in (0, 3)}
+        MenuInput(boot, MenuAudioTrace(boot), actions)
+    report = boot.run()
     block_count = len(report["blocks"])
     if args.summary:
         report["last_imports"] = list(zip(report.pop("import_sequence")[-32:], report.pop("import_frames")[-32:]))

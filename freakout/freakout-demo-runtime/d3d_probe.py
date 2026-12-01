@@ -69,8 +69,9 @@ PRIMITIVE_COUNTS = {1: (1, 0), 2: (2, 0), 3: (1, 1), 4: (3, 0), 5: (1, 2), 6: (1
 
 
 class D3DProbe:
-    def __init__(self, boot):
+    def __init__(self, boot, adapter_mode=ADAPTER_MODE):
         self.boot = boot
+        self.adapter_mode = adapter_mode
         self.events = []
         self.module_seen = False
         self.root = 0
@@ -583,7 +584,7 @@ class D3DProbe:
             native_display = name == "GetAdapterDisplayMode"
             output = arg(2) if native_display else arg(4)
             if arg(1) == 0 and (native_display or (arg(2) in (21, 22) and arg(3) == 0)):
-                mode = ADAPTER_MODE if native_display else (*ADAPTER_MODE[:3], arg(2))
+                mode = self.adapter_mode if native_display else (*self.adapter_mode[:3], arg(2))
                 self.boot.cpu.mem_write(output, struct.pack("<4I", *mode))
                 finish(S_OK, 12 if native_display else 20)
             else:
