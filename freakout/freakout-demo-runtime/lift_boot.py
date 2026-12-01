@@ -266,7 +266,7 @@ def branch_targets(ins, dispatches):
     return (end,)
 
 
-def add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches=None):
+def add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches=None, *, local_only=False):
     dispatches = dispatches or {}
     while pending:
         address = pending.pop()
@@ -274,6 +274,8 @@ def add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches=None
             continue
         limit = next((end for start, end in ranges if start <= address < end), None)
         if limit is None:
+            if local_only:
+                continue
             raise RuntimeError(f"untraced FreakOut target at {address:#x}")
         for ins in lifter.md.disasm(read_va(address, limit - address), address):
             mnemonic = ins.mnemonic.split()[-1]
@@ -323,6 +325,38 @@ def add_steam_input_blocks(lifter, read_va, sizes):
     ranges = [(0x4cb870, 0x4cba39), (0x4cba40, 0x4cbbe5)]
     collect_verified_edges(lifter, read_va, sizes, [], ranges, {})
 
+    if 0x482087 in sizes:
+        # Confirmation initializes the chosen submenu and its selection.
+        ranges = [(0x48208f, 0x48235c), (0x4c29e0, 0x4c2a19), (0x49f830, 0x49f8fe)]
+        add_verified_blocks(lifter, read_va, sizes, [0x48208f], ranges, local_only=True)
+    selector, table = 0x473a89, 0x473eb8
+    if selector in sizes:
+        if read_va(selector, 7) != b"\xff\x24\x85" + struct.pack("<I", table):
+            raise RuntimeError("unrecognized Steam main menu dispatch")
+        targets = struct.unpack("<6I", read_va(table, 24))
+        if any(not selector + 7 <= target < table for target in targets):
+            raise RuntimeError("invalid Steam main menu table")
+        ranges = [(0x410360, 0x410411), (0x43bfd0, 0x43c199), (0x43c780, 0x43c7e6),
+                  (selector + 7, table), (0x489840, 0x489e64), (0x4cbbf0, 0x4cbd00)]
+        add_verified_blocks(lifter, read_va, sizes, [*targets, 0x489840], ranges,
+                            {selector: targets}, local_only=True)
+
+
+def add_steam_animation_blocks(lifter, read_va, sizes):
+    # Matrix-to-quaternion conversion also takes the positive-trace branch as the pose rotates.
+    selector = 0x524f60
+    if selector in sizes:
+        collect_verified_edges(lifter, read_va, sizes, [], [(selector, 0x525083)], {})
+    selector, table = 0x43e02f, 0x43e1a4
+    if selector in sizes:
+        if read_va(selector, 7) != b"\xff\x24\x85" + struct.pack("<I", table):
+            raise RuntimeError("unrecognized Steam idle animation dispatch")
+        targets = struct.unpack("<5I", read_va(table, 20))
+        if any(not selector + 7 <= target < table for target in targets):
+            raise RuntimeError("invalid Steam idle animation table")
+        collect_verified_edges(lifter, read_va, sizes, list(targets),
+                               [(selector + 7, table)], {selector: targets})
+
 
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY):
     sys.path.insert(0, str(upstream / "tools/lift"))
@@ -350,6 +384,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
             elif module is boot.pe and boot.edition == "steam":
                 add_steam_resource_blocks(lifter, read_va, sizes)
                 add_steam_input_blocks(lifter, read_va, sizes)
+                add_steam_animation_blocks(lifter, read_va, sizes)
         for address, length in sorted(sizes.items()):
             if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):
                 continue

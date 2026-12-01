@@ -50,7 +50,8 @@ struct NativeGpu {
     DkScissor target_area;
     bool target_alpha, target_dirty;
     unsigned scene_x, scene_y, scene_width, scene_height;
-    unsigned arena, cursor, submitted_draws, frames;
+    unsigned arena, cursor, submitted_draws, frames, vertex_shader_draws;
+    bool vertex_shaders_active;
     uint64_t geometry_bytes, expanded_bytes;
 };
 
@@ -167,8 +168,11 @@ static bool init_programs(struct NativeGpu *gpu)
         DkShaderMaker maker;
         dkShaderMakerDefaults(&maker, gpu->code, offset);
         dkShaderInitialize(&gpu->programs[i], &maker);
-        if (!dkShaderIsValid(&gpu->programs[i]) ||
-            dkShaderGetStage(&gpu->programs[i]) != (i ? DkStage_Fragment : DkStage_Vertex))
+        if (!dkShaderIsValid(&gpu->programs[i]))
+            return false;
+        DkStage stage = dkShaderGetStage(&gpu->programs[i]);
+        if ((stage != DkStage_Vertex && stage != DkStage_Fragment) ||
+            (gpu_programs[i].source < 0 && stage != (i ? DkStage_Fragment : DkStage_Vertex)))
             return false;
         offset += align_up(gpu_programs[i].size, DK_SHADER_CODE_ALIGNMENT);
     }
@@ -381,9 +385,10 @@ bool gpu_present(Game *game)
     begin(gpu);
     ++gpu->frames;
     if (gpu->frames == 1 || !(gpu->frames % 30))
-        fprintf(game->log, "Live deko3d frame #%u: %u draws, 1280x720 swapchain\n",
-                game->presents, gpu->submitted_draws);
+        fprintf(game->log, "Live deko3d frame #%u: %u draws (%u with GPU vertex shading), 1280x720 swapchain\n",
+                game->presents, gpu->submitted_draws, gpu->vertex_shader_draws);
     gpu->submitted_draws = 0;
+    gpu->vertex_shader_draws = 0;
     return true;
 }
 
@@ -602,20 +607,32 @@ void gpu_release_surface(Game *game, const Surface *surface)
     }
 }
 
-bool gpu_draw(Game *game, const GpuVertex *vertices, unsigned count,
-              const uint16_t *indices, unsigned index_count,
+static unsigned gpu_program(int source)
+{
+    unsigned i = 0;
+    while (i < COUNT(gpu_programs) && gpu_programs[i].source != source)
+        ++i;
+    return i;
+}
+
+bool gpu_draw(Game *game, const GpuGeometry *geometry,
               const Surface *const textures[16], unsigned sampler_mask)
 {
-    if (!count)
+    if (!geometry->count)
         return true;
     struct NativeGpu *gpu = game->gpu;
     int source = game->pixel_shader ? program_source_index(game, game->pixel_shader) : textures[0] ? -1 : -2;
     if (game->pixel_shader && source < 0)
         return false;
-    unsigned program = 1;
-    while (program < COUNT(gpu_programs) && gpu_programs[program].source != source)
-        ++program;
-    if (program == COUNT(gpu_programs))
+    unsigned fragment_program = gpu_program(source);
+    bool native_vertex = geometry->vertex_constants != NULL;
+    int vertex_source = native_vertex ? program_source_index(game, game->vertex_shader) : -3;
+    if (native_vertex && vertex_source < 0)
+        return false;
+    unsigned vertex_program = gpu_program(vertex_source);
+    if (fragment_program == COUNT(gpu_programs) || vertex_program == COUNT(gpu_programs) ||
+        dkShaderGetStage(&gpu->programs[fragment_program]) != DkStage_Fragment ||
+        dkShaderGetStage(&gpu->programs[vertex_program]) != DkStage_Vertex)
         return false;
     DkResHandle handles[16] = {0};
     for (unsigned slot = 0; slot < 16; ++slot) {
@@ -633,28 +650,61 @@ bool gpu_draw(Game *game, const GpuVertex *vertices, unsigned count,
         handles[slot] = dkMakeTextureHandle(index, sampler);
     }
 
-    unsigned bytes = count * sizeof *vertices, index_bytes = index_count * sizeof *indices;
-    unsigned index_offset = align_up(bytes, 256), constants_offset = align_up(index_offset + index_bytes, 256), offset;
-    if (!reserve(gpu, constants_offset + sizeof game->pixel_constants, &offset))
+    unsigned bytes = geometry->count * geometry->stride;
+    unsigned index_bytes = geometry->index_count * geometry->index_size;
+    unsigned index_offset = align_up(bytes, 256);
+    unsigned fragment_offset = align_up(index_offset + index_bytes, 256);
+    unsigned vertex_offset = align_up(fragment_offset + (game->pixel_shader ? sizeof game->pixel_constants : 0), 256);
+    struct {
+        ShaderVec registers[256];
+        uint32_t flags[4];
+    } vertex_uniforms;
+    unsigned uniform_bytes = align_up(sizeof vertex_uniforms, 256);
+    unsigned upload_bytes = native_vertex ? vertex_offset + uniform_bytes : vertex_offset;
+    unsigned offset;
+    if (!reserve(gpu, upload_bytes, &offset))
         return false;
     uint8_t *upload = dkMemBlockGetCpuAddr(gpu->upload);
-    memcpy(upload + offset, vertices, bytes);
-    memcpy(upload + offset + index_offset, indices, index_bytes);
-    memcpy(upload + offset + constants_offset, game->pixel_constants, sizeof game->pixel_constants);
+    memcpy(upload + offset, geometry->vertices, bytes);
+    if (index_bytes)
+        memcpy(upload + offset + index_offset, geometry->indices, index_bytes);
+    if (game->pixel_shader)
+        memcpy(upload + offset + fragment_offset, game->pixel_constants, sizeof game->pixel_constants);
+    if (native_vertex) {
+        memcpy(vertex_uniforms.registers, geometry->vertex_constants, sizeof vertex_uniforms.registers);
+        vertex_uniforms.flags[0] = geometry->software_skin;
+        vertex_uniforms.flags[1] = vertex_uniforms.flags[2] = vertex_uniforms.flags[3] = 0;
+        memcpy(upload + offset + vertex_offset, &vertex_uniforms, sizeof vertex_uniforms);
+    }
     DkGpuAddr address = dkMemBlockGetGpuAddr(gpu->upload) + offset;
     DkCmdBuf commands = gpu->commands;
-    const DkShader *programs[] = {&gpu->programs[0], &gpu->programs[program]};
+    const DkShader *programs[] = {&gpu->programs[vertex_program], &gpu->programs[fragment_program]};
     dkCmdBufBindShaders(commands, DkStageFlag_GraphicsMask, programs, 2);
     if (game->pixel_shader)
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address + constants_offset, sizeof game->pixel_constants);
+        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address + fragment_offset, sizeof game->pixel_constants);
+    if (native_vertex)
+        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address + vertex_offset, uniform_bytes);
     if (sampler_mask)
         dkCmdBufBindTextures(commands, DkStage_Fragment, 0, handles, 16);
-    DkVtxAttribState attributes[SHADER_VARYINGS + 1];
-    for (unsigned i = 0; i < COUNT(attributes); ++i)
-        attributes[i] = (DkVtxAttribState){.offset = i * 16, .size = DkVtxAttribSize_4x32,
-                                          .type = DkVtxAttribType_Float};
-    const DkVtxBufferState buffer = {.stride = sizeof *vertices};
-    dkCmdBufBindVtxAttribState(commands, attributes, COUNT(attributes));
+    DkVtxAttribState attributes[16] = {0};
+    unsigned attribute_count = native_vertex ? COUNT(attributes) : SHADER_VARYINGS + 1;
+    static const DkVtxAttribSize attribute_sizes[] = {
+        DkVtxAttribSize_1x32, DkVtxAttribSize_2x32, DkVtxAttribSize_3x32, DkVtxAttribSize_4x32, DkVtxAttribSize_4x8,
+    };
+    for (unsigned i = 0; i < attribute_count; ++i) {
+        if (native_vertex && !geometry->attributes[i].present) {
+            attributes[i].isFixed = true;
+            continue;
+        }
+        bool color = native_vertex && geometry->attributes[i].type == 4;
+        attributes[i] = (DkVtxAttribState){
+            .offset = native_vertex ? geometry->attributes[i].offset : i * 16,
+            .size = native_vertex ? attribute_sizes[geometry->attributes[i].type] : DkVtxAttribSize_4x32,
+            .type = color ? DkVtxAttribType_Unorm : DkVtxAttribType_Float, .isBgra = color,
+        };
+    }
+    const DkVtxBufferState buffer = {.stride = geometry->stride};
+    dkCmdBufBindVtxAttribState(commands, attributes, attribute_count);
     dkCmdBufBindVtxBufferState(commands, &buffer, 1);
     dkCmdBufBindVtxBuffer(commands, 0, address, bytes);
 
@@ -696,10 +746,25 @@ bool gpu_draw(Game *game, const GpuVertex *vertices, unsigned count,
     unsigned channels = gpu->target_alpha ? DkColorMask_RGBA : DkColorMask_RGB;
     dkColorWriteStateSetMask(&mask, 0, game->raster[D3D_COLOR_WRITE_ENABLE] & channels);
     dkCmdBufBindColorWriteState(commands, &mask);
-    dkCmdBufBindIdxBuffer(commands, DkIdxFormat_Uint16, address + index_offset);
-    dkCmdBufDrawIndexed(commands, DkPrimitive_Triangles, index_count, 1, 0, 0, 0);
+    if (index_bytes) {
+        DkIdxFormat format = geometry->index_size == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16;
+        dkCmdBufBindIdxBuffer(commands, format, address + index_offset);
+        dkCmdBufDrawIndexed(commands, geometry->primitive, geometry->index_count, 1, 0,
+                           -(int32_t)geometry->minimum, 0);
+    } else {
+        dkCmdBufDraw(commands, geometry->primitive, geometry->count, 1, 0, 0);
+    }
+    if (native_vertex) {
+        ++gpu->vertex_shader_draws;
+        if (!gpu->vertex_shaders_active) {
+            gpu->vertex_shaders_active = true;
+            fprintf(game->log, "Live deko3d vertex shaders active at Present #%u\n", game->presents);
+        }
+    }
     gpu->geometry_bytes += bytes + index_bytes;
-    gpu->expanded_bytes += index_count * sizeof *vertices;
+    unsigned expanded = geometry->primitive == DkPrimitive_Triangles ? geometry->index_count :
+                        (geometry->index_count - 2) * 3;
+    gpu->expanded_bytes += expanded * sizeof(GpuVertex);
     ++gpu->submitted_draws;
     return true;
 }

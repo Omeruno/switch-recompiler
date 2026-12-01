@@ -4,11 +4,25 @@
 #include "game.h"
 #include "shader.h"
 
+typedef struct {
+    uint16_t offset;
+    uint8_t type;
+    bool present;
+} VertexAttribute;
+
 #ifdef __SWITCH__
 typedef struct {
     float position[4];
     ShaderVaryings varying;
 } GpuVertex;
+
+typedef struct {
+    const void *vertices, *indices;
+    unsigned count, stride, index_count, index_size, primitive, minimum;
+    const VertexAttribute *attributes;
+    const ShaderVec *vertex_constants;
+    bool software_skin;
+} GpuGeometry;
 
 bool gpu_start(Game *game);
 void gpu_close(Game *game);
@@ -19,8 +33,7 @@ bool gpu_present(Game *game);
 unsigned gpu_output_width(const Game *game);
 unsigned gpu_output_height(const Game *game);
 bool gpu_fallback(Game *game, const char *reason);
-bool gpu_draw(Game *game, const GpuVertex *vertices, unsigned count,
-              const uint16_t *indices, unsigned index_count,
+bool gpu_draw(Game *game, const GpuGeometry *geometry,
               const Surface *const textures[16], unsigned sampler_mask);
 #endif
 

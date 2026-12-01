@@ -62,7 +62,7 @@ static void stage_vertex(GpuVertex *vertex, const ClipVertex *source, bool progr
 
 typedef struct {
     Shader vertex, pixel;
-    struct { uint16_t offset; uint8_t type; bool present; } attributes[16];
+    VertexAttribute attributes[16];
     const Surface *textures[16];
     const Game *game;
     unsigned fragments;
@@ -725,6 +725,33 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         fputc('\n', g->log);
     }
 
+    bool valid = true;
+#ifdef __SWITCH__
+    if (g->gpu && (g->raster[52] || !gpu_set_target(g, target.surface, target.depth_surface)))
+        valid = gpu_fallback(g, "unsupported draw target or stencil state");
+    if (valid && g->gpu && programmable && g->vertex_shader && g->pixel_shader) {
+        if (minimum > INT32_MAX)
+            return false;
+        for (unsigned i = 0; ib && i < index_count; ++i) {
+            const uint8_t *index = indices + i * index_size;
+            uint32_t id = get16(index);
+            if (index_size == 4)
+                id |= (uint32_t)get16(index + 2) << 16;
+            if (id < minimum || id - minimum >= count)
+                return false;
+        }
+        const GpuGeometry geometry = {
+            .vertices = vertices, .indices = indices, .count = count, .stride = g->stride,
+            .index_count = index_count, .index_size = index_size, .primitive = type, .minimum = minimum,
+            .attributes = shaders.attributes, .vertex_constants = shaders.vertex.constants,
+            .software_skin = shaders.software_skin,
+        };
+        if (gpu_draw(g, &geometry, shaders.textures, shaders.pixel.samplers)) {
+            ++g->program_draws;
+            return true;
+        }
+    }
+#endif
     if (!g->render_scratch)
         g->render_scratch = calloc(1, sizeof *g->render_scratch);
     struct RenderScratch *scratch = g->render_scratch;
@@ -736,10 +763,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         row_map = (uint32_t *)(cache + scratch->rows);
         memset(row_map, 0, count * sizeof *row_map);
     }
-    bool valid = true;
 #ifdef __SWITCH__
-    if (g->gpu && (g->raster[52] || !gpu_set_target(g, target.surface, target.depth_surface)))
-        valid = gpu_fallback(g, "unsupported draw target or stencil state");
     unsigned gpu_count = 0, draw_count = 0;
     bool staged = false;
     if (valid && g->gpu) {
@@ -819,7 +843,12 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
 #ifdef __SWITCH__
     if (valid && staged && draw_count) {
         const Surface *fixed_textures[16] = {texture};
-        if (!gpu_draw(g, scratch->vertices, gpu_count, scratch->indices, draw_count,
+        const GpuGeometry geometry = {
+            .vertices = scratch->vertices, .indices = scratch->indices, .count = gpu_count,
+            .stride = sizeof *scratch->vertices, .index_count = draw_count, .index_size = sizeof *scratch->indices,
+            .primitive = 4,
+        };
+        if (!gpu_draw(g, &geometry,
                       programmable ? shaders.textures : fixed_textures,
                       programmable ? shaders.pixel.samplers : texture != NULL)) {
             valid = gpu_fallback(g, "unsupported shader or GPU upload limit");

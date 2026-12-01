@@ -129,7 +129,7 @@ def arithmetic(name, arguments, vertex):
     raise ValueError(f'unhandled arithmetic {name!r}')
 
 
-def assignment(destination, name, lanes, vertex):
+def assignment(destination, name, lanes, vertex, opcode):
     selected = ''.join(lane for i, lane in enumerate(_LANES)
                        if ((destination >> (16 + i)) & 1) and lane in lanes)
     if not selected:
@@ -146,16 +146,25 @@ def assignment(destination, name, lanes, vertex):
         name = f'clamp({name}, 0.0, 1.0)'
     register = register_name(destination, vertex)
     if vertex and register == 'addr0':
-        return f'{register}.{selected} = ivec{len(selected)}(roundEven(({name}).{selected}));' if len(selected) > 1 else f'{register}.{selected} = int(roundEven(({name}).{selected}));'
+        convert = 'roundEven' if opcode == _ARITHMETIC['mova'][0] else 'floor'
+        cast = f'ivec{len(selected)}' if len(selected) > 1 else 'int'
+        return f'{register}.{selected} = {cast}({convert}(({name}).{selected}));'
     return f'{register}.{selected} = ({name}).{selected};'
 
 
-def translate(shader):
+def translate(shader, *, native_vertex=False):
     vertex = shader.kind == 'v'
     limit = 256 if vertex else 32
-    code = ['#version 460', f'layout(std140, binding = 0) uniform Registers {{ vec4 constants[{limit}]; }};']
+    if native_vertex and not vertex:
+        raise ValueError('native vertex inputs require a vertex shader')
+    stream = list(commands(shader))
+    flags = ' uvec4 stream_flags;' if native_vertex else ''
+    code = ['#version 460', f'layout(std140, binding = 0) uniform Registers {{ vec4 constants[{limit}];{flags} }};']
     if vertex:
-        code += [f'layout(location = {i}) in vec4 v{i};' for i in range(16)]
+        inputs = {register_index(words[1]): words[0] & 15 for token, words in stream
+                  if token & 65535 == 31 and register_type(words[1]) == 1}
+        code += [f'layout(location = {i}) in vec4 {"attribute" if native_vertex else "v"}{i};'
+                 for i in (sorted(inputs) if native_vertex else range(16))]
         code += [f'layout(location = {i}) out vec4 out_color{i};' for i in range(2)]
         code += [f'layout(location = {i + 2}) out vec4 out_tex{i};' for i in range(8)]
     else:
@@ -163,7 +172,6 @@ def translate(shader):
         code += [f'layout(location = {i + 2}) in vec4 coord{i};' for i in range(8)]
         code += ['layout(location = 0) out vec4 result0;']
 
-    stream = list(commands(shader))
     samplers = {}
     definitions = {}
     for token, words in stream:
@@ -189,6 +197,15 @@ def translate(shader):
     code += [f'    return index >= 0 && index < {limit} ? constants[index] : vec4(0.0);', '}', 'void main() {']
     code += [f'    vec4 r{i} = vec4(0.0);' for i in range(32)]
     if vertex:
+        if native_vertex:
+            for i in range(16):
+                usage = inputs.get(i)
+                value = f'attribute{i}' if usage is not None else 'vec4(0.0)'
+                if usage == 1:
+                    value = f'stream_flags.x != 0u ? vec4(0.0, 0.0, 0.0, 1.0) : {value}'
+                elif usage == 2:
+                    value = f'stream_flags.x != 0u ? vec4(0.0) : {value}'
+                code.append(f'    vec4 v{i} = {value};')
         code += ['    vec4 position = vec4(0.0);', '    ivec4 addr0 = ivec4(0);']
         code += [f'    out_color{i} = vec4(0.0);' for i in range(2)]
         code += [f'    out_tex{i} = vec4(0.0);' for i in range(8)]
@@ -222,7 +239,7 @@ def translate(shader):
             raise ValueError(f'unhandled shader opcode {opcode}')
         target = f'q{index}'
         code.append(f'    vec4 {target} = {value};')
-        pending.append(assignment(dest, target, lanes, vertex))
+        pending.append(assignment(dest, target, lanes, vertex, opcode))
         if index + 1 == len(stream) or not stream[index + 1][0] & 0x40000000:
             code.extend(f'    {line}' for line in pending)
             pending.clear()

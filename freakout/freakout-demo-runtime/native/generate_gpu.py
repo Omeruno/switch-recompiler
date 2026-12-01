@@ -1,4 +1,4 @@
-"""Compile the live rasterizer's built-in shaders and the demo's DX9 fragment programs."""
+"""Compile the live renderer's built-in shaders and the game's DX9 programs."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -42,13 +42,12 @@ def generate(assets, output, uam):
     shaders = [path for path in sorted(shader_dir.iterdir()) if path.suffix.lower() in ('.vsh', '.psh')]
     programs = [(-3, 'vert', passthrough()), (-2, 'frag', fixed(False)), (-1, 'frag', fixed(True))]
     for i, path in enumerate(shaders):
-        if path.suffix.lower() != '.psh':
-            continue
         shader = assemble(path.read_text(encoding='latin1'))
-        if any(token & 65535 == 31 and register_type(words[1]) == 10 and
+        if shader.kind == 'v':
+            programs.append((i, 'vert', translate(shader, native_vertex=True)))
+        elif not any(token & 65535 == 31 and register_type(words[1]) == 10 and
                (words[0] >> 27 & 15) != 2 for token, words in commands(shader)):
-            continue
-        programs.append((i, 'frag', translate(shader)))
+            programs.append((i, 'frag', translate(shader)))
     declarations, catalog = [], []
     with tempfile.TemporaryDirectory(prefix='freakout-gpu-') as scratch:
         for i, (source, stage, code) in enumerate(programs):
@@ -58,7 +57,7 @@ def generate(assets, output, uam):
             declarations.append(f'static const uint8_t gpu_code_{i}[] = {{\n    {data}\n}};')
             catalog.append(f'    {{{source}, gpu_code_{i}, sizeof gpu_code_{i}}},')
     output.write_text('\n'.join((*declarations, 'static const GpuCode gpu_programs[] = {', *catalog, '};', '')))
-    print(f'Compiled {len(programs) - 3} DX9 fragment programs and three built-in programs.')
+    print(f'Compiled {len(programs) - 3} DX9 programs and three built-in programs.')
 
 
 if __name__ == '__main__':
