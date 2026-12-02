@@ -2,17 +2,19 @@
 
 ## Диагностическая сборка Steam
 
-Из каталога `freakout-demo-runtime`:
+Для воспроизведения сборки с маршрутом подтверждения используй совместимый
+Steam-профиль `Data/User/profile.pro`. Из каталога `freakout-demo-runtime`:
 
 ```sh
-python native/generate.py /path/to/steam/FreakOut.exe /path/to/pcrecomp /path/to/steam --edition steam
+python native/generate.py /path/to/steam/FreakOut.exe /path/to/pcrecomp /path/to/steam --edition steam \
+  --steam-menu-script tests/steam-profile-popup-confirm-x86.txt
 python native/generate_gpu.py /path/to/steam native/generated-steam/gpu_shaders.inc
 make -C native EDITION=steam
 ```
 
 `FreakOutSteamDiagnostic.nro` использует проверенные модули Steam и читает ресурсы из
 `switch/FreakOutNative/FreakOut Extreme Freeride/` или `switch/FreakOutSteam/`.
-Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.9.log`. Удержание L при
+Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.10.log`. Удержание L при
 старте выбирает CPU для сравнения с deko3d. Генератор записывает чистый запуск
 до кадра 540. Если в каталоге игры есть `Data/User/profile.pro`, он объединяет
 эту трассу с прогоном сохранённого профиля до кадра 665, включая направления и возврат в меню.
@@ -24,14 +26,17 @@ make -C native EDITION=steam
 подтверждает подключение. Для сравнения удерживай R при открытии NRO, чтобы запустить режим
 клавиатуры. На Linux режим клавиатуры выбирается переменной `FREAKOUT_DIRECTINPUT=0`.
 
-Чтобы добавить в генерацию отдельную последовательность меню Steam, передай
-`--steam-menu-script /path/to/route.txt`. С сохранённым профилем каждая строка задаёт кадр,
+Чтобы добавить в генерацию последовательность меню Steam, передай
+`--steam-menu-script /path/to/route.txt`. Флаг можно передать несколько раз.
+Генератор объединяет найденные блоки со стандартными трассами чистого и сохранённого профилей.
+В каждом дополнительном файле строка задаёт кадр,
 сканкод в hex и состояние: 1 для нажатия и 0 для отпускания. Сканкоды `c8 cb cd d0`
 соответствуют стрелкам, `1c` подтверждению, `01` возврату и `39` пробелу.
 Для прогона Linux с профилем из Steam-комплекта есть маршруты `tests/steam-profile-first.txt`
 и `tests/steam-profile-popup.txt`. Второй воспроизводит ↓ → A, отмену через B и вход
 через первый профиль. `tests/steam-profile-popup-confirm.txt` проверяет A внутри окна
-выбора, где остаётся остановка в гостевом коде по адресу `0x0063264D`.
+выбора. `tests/steam-profile-popup-confirm-x86.txt` воспроизводит эту последовательность
+клавишами в x86-трассе, включая освобождение ресурсов при закрытии экрана.
 Сценарий `tests/steam-menu-pad.txt` подаёт все обычные кнопки, курки и стики в главном меню. В Linux-рантайме
 `p:<маска>` задаёт кнопку по маске в hex, `s:0`–`s:3` задают оси LX, LY, RX, RY
 в диапазоне от −32768 до 32767, `t:0` и `t:1` задают курки в диапазоне от 0 до 255.

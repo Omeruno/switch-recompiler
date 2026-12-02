@@ -179,8 +179,8 @@ def main():
     args.add_argument('--edition', choices=GAME_EDITIONS, default='demo')
     args.add_argument('--checkpoint', choices=('race', 'menu', 'startup', 'draw', 'texture'))
     args.add_argument('--out', type=Path)
-    args.add_argument('--steam-menu-script', type=Path,
-                      help='replay a saved-profile route using frame, hex scan code and press state')
+    args.add_argument('--steam-menu-script', type=Path, action='append', default=[],
+                      help='add a saved-profile route to the standard traces (repeatable)')
     options = args.parse_args()
     steam = options.edition == 'steam'
     checkpoint = options.checkpoint or ('startup' if steam else 'menu')
@@ -193,7 +193,7 @@ def main():
     options.out = options.out or HOME / ('generated-steam' if steam else 'generated')
     try:
         payload = load_game_modules(options.exe, options.edition)
-        input_script = load_menu_script(options.steam_menu_script) if options.steam_menu_script else None
+        input_scripts = [load_menu_script(path) for path in options.steam_menu_script]
     except (OSError, ValueError) as error:
         args.error(str(error))
     options.out.mkdir(parents=True, exist_ok=True)
@@ -215,14 +215,17 @@ def main():
         generate_shaders(assets, options.out)
         if menu:
             profile = boot.asset_path('Data/User/profile.pro') if steam else None
-            if input_script and (not profile or not profile.is_file()):
+            if input_scripts and (not profile or not profile.is_file()):
                 args.error('--steam-menu-script requires Data/User/profile.pro')
             if profile and profile.is_file():
-                with ProcessPoolExecutor(max_workers=1) as workers:
-                    saved_blocks = workers.submit(trace_steam_saved_profile, payload, assets, profile, input_script)
+                routes = [None, *input_scripts]
+                with ProcessPoolExecutor(max_workers=min(3, len(routes))) as workers:
+                    saved_traces = [workers.submit(trace_steam_saved_profile, payload, assets, profile, route)
+                                    for route in routes]
                     trace_menu(boot, race)
-                    for address, length in saved_blocks.result().items():
-                        boot.block_sizes[address] = max(boot.block_sizes.get(address, 0), length)
+                    for saved_trace in saved_traces:
+                        for address, length in saved_trace.result().items():
+                            boot.block_sizes[address] = max(boot.block_sizes.get(address, 0), length)
             else:
                 trace_menu(boot, race)
             if not steam and boot.status.startswith('frame boundary:') and (Path(scratch) / 'data/user/profile.pro').is_file():
