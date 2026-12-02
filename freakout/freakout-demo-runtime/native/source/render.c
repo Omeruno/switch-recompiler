@@ -729,7 +729,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
 #ifdef __SWITCH__
     if (g->gpu && (g->raster[52] || !gpu_set_target(g, target.surface, target.depth_surface)))
         valid = gpu_fallback(g, "unsupported draw target or stencil state");
-    if (valid && g->gpu && programmable && g->vertex_shader && g->pixel_shader) {
+    if (valid && g->gpu && g->gpu_vertex_programs && programmable && g->vertex_shader && g->pixel_shader) {
         if (minimum > INT32_MAX)
             return false;
         for (unsigned i = 0; ib && i < index_count; ++i) {

@@ -74,7 +74,7 @@ typedef struct {
     unsigned frame_width, frame_height, raster_divisor;
     struct NativeGpu *gpu;
     uint32_t texture_generation;
-    bool gpu_requested;
+    bool gpu_requested, gpu_vertex_programs;
     unsigned current_thread, thread_count, import_slice;
     uint64_t clock;
     GuestThread threads[MAX_THREADS];

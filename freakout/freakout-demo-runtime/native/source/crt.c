@@ -15,6 +15,38 @@ static const char *str(uint32_t address)
     return (const char *)guest_pointer(address);
 }
 
+static const char save_backup_suffix[] = ".freakout-previous";
+
+static int replace_save(const char *pending, const char *path)
+{
+    if (!rename(pending, path))
+        return 0;
+    if (errno != EEXIST)
+        return -1;
+
+    // The Switch SD filesystem can refuse to rename over an existing entry.
+    // Keep the readable save until the flushed replacement is installed.
+    struct stat status;
+    if (stat(path, &status))
+        return -1;
+    if (!S_ISREG(status.st_mode)) {
+        errno = EISDIR;
+        return -1;
+    }
+    char backup[1056];
+    snprintf(backup, sizeof backup, "%s%s", path, save_backup_suffix);
+    if ((unlink(backup) && errno != ENOENT) || rename(path, backup))
+        return -1;
+    if (rename(pending, path)) {
+        int error = errno;
+        if (!rename(backup, path))
+            errno = error;
+        return -1;
+    }
+    unlink(backup);
+    return 0;
+}
+
 static bool open_file(Game *g, uint32_t name, uint32_t mode)
 {
     const char *filename = str(name), *method = str(mode);
@@ -23,12 +55,12 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
         return result(g, 0, 0);
     bool profile = !strcasecmp(filename, "Data\\User\\profile.pro") ||
                    !strcasecmp(filename, "Data/User/profile.pro");
+    const char *eligible = profile ? "Data/User/profile.pro" :
+        !strcasecmp(filename, "language.cfg") ? "language.cfg" : NULL;
     char path[1024], temp[1056];
     FILE *file = NULL;
     void *memory = NULL;
     if (writing) {
-        const char *eligible = !strcasecmp(filename, "language.cfg") ? "language.cfg" :
-            profile ? "Data/User/profile.pro" : NULL;
         if (!eligible || !asset_path(g, eligible, path))
             return result(g, 0, 0);
         snprintf(temp, sizeof temp, "%s.tmp.XXXXXX", path);
@@ -42,9 +74,16 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
         }
     } else {
         file = open_asset(g, filename);
+        bool recovered = false;
+        if (!file && errno == ENOENT && eligible) {
+            char backup[64];
+            snprintf(backup, sizeof backup, "%s%s", eligible, save_backup_suffix);
+            file = open_asset(g, backup);
+            recovered = file != NULL;
+        }
         if (FO_STEAM_EDITION && profile) {
             fprintf(g->log, "Profile read at Present #%u: %s\n",
-                    g->presents, file ? "opened" : "not found");
+                    g->presents, recovered ? "recovered previous save" : file ? "opened" : "not found");
             fflush(g->log);
         }
         if (!file)
@@ -98,24 +137,34 @@ static bool file_call(Game *g, const char *name, uint32_t arguments, uint32_t ha
     const char *pending = g->pending_save[slot];
     if (!strcmp(name, "fclose")) {
         g->files[slot] = NULL;
-        bool saved = !ferror(file);
-        if (pending && (fflush(file) || fsync(fileno(file))))
-            saved = false;
-        if (fclose(file))
-            saved = false;
+        const char *failure = ferror(file) ? "write" : NULL;
+        int error = failure ? EIO : 0;
+        if (pending && !failure && (fflush(file) || fsync(fileno(file)))) {
+            failure = "flush";
+            error = errno;
+        }
+        if (fclose(file) && !failure) {
+            failure = "close";
+            error = errno;
+        }
         free(g->file_memory[slot]);
         g->file_memory[slot] = NULL;
         if (pending) {
-            if (saved && rename(pending, g->save_path[slot]))
-                saved = false;
-            if (!saved)
+            if (!failure && replace_save(pending, g->save_path[slot])) {
+                failure = "replace";
+                error = errno;
+            }
+            if (failure) {
                 unlink(pending);
-            fprintf(g->log, "%s %s\n", saved ? "Saved" : "Could not save", g->save_path[slot]);
+                fprintf(g->log, "Could not save %s (%s, errno=%d)\n", g->save_path[slot], failure, error);
+            } else {
+                fprintf(g->log, "Saved %s\n", g->save_path[slot]);
+            }
             free(g->pending_save[slot]);
             free(g->save_path[slot]);
             g->pending_save[slot] = g->save_path[slot] = NULL;
         }
-        return result(g, saved ? 0 : UINT32_MAX, 0);
+        return result(g, failure ? UINT32_MAX : 0, 0);
     }
     if (!strcmp(name, "ftell"))
         return result(g, ftell(file), 0);

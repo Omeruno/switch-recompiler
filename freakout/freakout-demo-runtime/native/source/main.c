@@ -104,8 +104,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
-#define BUILD_NAME "FreakOut Steam 0.1.10 diagnostic"
-#define LOG_PATH LOG_DIR "/diagnostic-0.1.10.log"
+#define BUILD_NAME "FreakOut Steam 0.1.12 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.12.log"
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"
@@ -189,7 +189,8 @@ int main(void)
     Output out = {.console_open = true};
     padInitializeDefault(&out.pad);
     padUpdate(&out.pad);
-    bool use_gpu = !(padGetButtons(&out.pad) & HidNpadButton_L);
+    uint64_t launch_buttons = padGetButtons(&out.pad);
+    bool use_gpu = !(launch_buttons & HidNpadButton_L);
     puts("FreakOut Extreme Freeride - ARM64");
     puts(BUILD_NAME);
     if (use_gpu)
@@ -204,11 +205,13 @@ int main(void)
     FILE *log = fopen(LOG_PATH, "w");
     Game *game = calloc(1, sizeof *game);
     if (game) {
-        game->controller_enabled = FO_STEAM_EDITION && !(padGetButtons(&out.pad) & HidNpadButton_R);
+        game->controller_enabled = FO_STEAM_EDITION && !(launch_buttons & HidNpadButton_R);
+        game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
         if (log) {
-            fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\nInput: %s\n",
+            fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\nInput: %s\nVertex processing: %s\n",
                     use_gpu ? "deko3d" : "CPU", assets,
-                    game->controller_enabled ? "Nintendo Switch Controller via DirectInput" : "Switch pad to PC keyboard");
+                    game->controller_enabled ? "Nintendo Switch Controller via DirectInput" : "Switch pad to PC keyboard",
+                    use_gpu && game->gpu_vertex_programs ? "deko3d vertex shaders" : "CPU");
             fflush(log);
         }
         bool passed = run(game, assets, log ? log : stdout, 0, present_switch, poll_switch, &out, 2, use_gpu);

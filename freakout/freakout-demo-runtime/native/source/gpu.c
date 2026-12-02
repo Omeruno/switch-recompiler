@@ -179,6 +179,16 @@ static bool init_programs(struct NativeGpu *gpu)
     return true;
 }
 
+static void debug_message(void *user, const char *context, DkResult result, const char *message)
+{
+    Game *game = user;
+    if (message) {
+        fprintf(game->log, "deko3d at Present #%u (%s, result %u): %s\n", game->presents,
+                context ? context : "device", (unsigned)result, message);
+        fflush(game->log);
+    }
+}
+
 bool gpu_start(Game *game)
 {
     if (game->back.format != 22 || !game->raster_divisor)
@@ -200,6 +210,8 @@ bool gpu_start(Game *game)
     gpu->target_area = (DkScissor){gpu->scene_x, gpu->scene_y, gpu->scene_width, gpu->scene_height};
     DkDeviceMaker device;
     dkDeviceMakerDefaults(&device);
+    device.userData = game;
+    device.cbDebug = debug_message;
     gpu->device = dkDeviceCreate(&device);
     if (!gpu->device)
         goto fail;
@@ -365,20 +377,30 @@ bool gpu_present(Game *game)
     dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
     dkCmdBufCopyImage(gpu->commands, &src, &full, &dst, &full, 0);
     DkCmdList list = dkCmdBufFinishList(gpu->commands);
-    if (!list)
+    if (!list) {
+        fprintf(game->log, "deko3d: empty present command list at Present #%u\n", game->presents);
         return false;
+    }
     dkQueueSubmitCommands(gpu->queue, list);
-    if (dkQueueIsInErrorState(gpu->queue))
+    if (dkQueueIsInErrorState(gpu->queue)) {
+        fprintf(game->log, "deko3d: queue failed after submit at Present #%u\n", game->presents);
         return false;
+    }
     dkQueueSignalFence(gpu->queue, &gpu->frame_fences[gpu->arena], false);
     gpu->frame_pending[gpu->arena] = true;
     dkQueuePresentImage(gpu->queue, gpu->swapchain, slot);
-    if (dkQueueIsInErrorState(gpu->queue))
+    if (dkQueueIsInErrorState(gpu->queue)) {
+        fprintf(game->log, "deko3d: queue failed after present at Present #%u\n", game->presents);
         return false;
+    }
     gpu->arena = (gpu->arena + 1) % FRAME_COUNT;
     if (gpu->frame_pending[gpu->arena]) {
-        if (dkFenceWait(&gpu->frame_fences[gpu->arena], -1) != DkResult_Success)
+        DkResult result = dkFenceWait(&gpu->frame_fences[gpu->arena], -1);
+        if (result != DkResult_Success) {
+            fprintf(game->log, "deko3d: fence wait failed at Present #%u with result %u\n",
+                    game->presents, (unsigned)result);
             return false;
+        }
         gpu->frame_pending[gpu->arena] = false;
     }
     gpu->cursor = 0;
