@@ -238,14 +238,14 @@ def add_profile_blocks(lifter, read_va, sizes):
     collect_verified_edges(lifter, read_va, sizes, [0x4872cf, 0x4d5110, 0x4d68e5], ranges, {})
 
 
-def collect_verified_edges(lifter, read_va, sizes, pending, ranges, dispatches):
+def collect_verified_edges(lifter, read_va, sizes, pending, ranges, dispatches, *, local_only=False):
     for address, length in sizes.items():
         if not any(start <= address < end for start, end in ranges):
             continue
         instructions = list(lifter.md.disasm(read_va(address, length), address))
         if instructions:
             pending.extend(branch_targets(instructions[-1], dispatches))
-    add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches)
+    add_verified_blocks(lifter, read_va, sizes, pending, ranges, dispatches, local_only=local_only)
 
 
 def branch_targets(ins, dispatches):
@@ -336,10 +336,61 @@ def add_steam_input_blocks(lifter, read_va, sizes):
         targets = struct.unpack("<6I", read_va(table, 24))
         if any(not selector + 7 <= target < table for target in targets):
             raise RuntimeError("invalid Steam main menu table")
-        ranges = [(0x410360, 0x410411), (0x43bfd0, 0x43c199), (0x43c780, 0x43c7e6),
-                  (selector + 7, table), (0x489840, 0x489e64), (0x4cbbf0, 0x4cbd00)]
-        add_verified_blocks(lifter, read_va, sizes, [*targets, 0x489840], ranges,
+        ranges = [(0x410360, 0x410411), (0x411490, 0x4114ee), (0x4163f0, 0x416402),
+                  (0x418870, 0x4188a3), (0x4193e0, 0x419464), (0x4199d0, 0x419b5e),
+                  (0x41a2d0, 0x41a321),
+                  (0x438450, 0x43867e), (0x43bfd0, 0x43c199),
+                  (0x43c780, 0x43c7e6), (0x43ce40, 0x43cec2),
+                  (selector + 7, table), (0x489840, 0x489e64), (0x4cbbf0, 0x4cbd00),
+                  (0x4e9230, 0x4e927d), (0x531d10, 0x531d1c), (0x532330, 0x5324db), (0x56c2b0, 0x56c2c3),
+                  (0x56c2d0, 0x56c344), (0x56c350, 0x56c3a2), (0x56c3b0, 0x56c3ef),
+                  (0x56c4d0, 0x56c4e5)]
+        add_verified_blocks(lifter, read_va, sizes, [*targets, 0x4193e0, 0x4199d0, 0x489840], ranges,
                             {selector: targets}, local_only=True)
+        add_steam_submenu_blocks(lifter, read_va, sizes)
+
+
+def add_steam_submenu_blocks(lifter, read_va, sizes):
+    # Options has seven actions in a separate jump table. Multiplayer has direct branches.
+    selector, table = 0x478e0e, 0x478fe0
+    if read_va(selector, 7) != b"\xff\x24\x85" + struct.pack("<I", table):
+        raise RuntimeError("unrecognized Steam options dispatch")
+    targets = struct.unpack("<7I", read_va(table, 28))
+    if any(not selector + 7 <= target < table for target in targets):
+        raise RuntimeError("invalid Steam options table")
+    ranges = [(0x421b20, 0x421b67), (0x425c90, 0x425cc9), (0x425cd0, 0x425d4e), (0x42f770, 0x42f777),
+              (0x430060, 0x43009d), (0x4308b0, 0x4308d9), (0x452f60, 0x452fb9),
+              (0x473f30, 0x4742bc), (0x478cf0, table)]
+    collect_verified_edges(lifter, read_va, sizes, [0x42f770, 0x473f30, 0x478cf0], ranges,
+                           {selector: targets}, local_only=True)
+
+
+def add_steam_profile_input_blocks(lifter, read_va, sizes):
+    entry, highlight = 0x485680, 0x4856b2
+    if 0x440890 not in sizes and entry not in sizes:
+        return
+    # Both navigation actions converge on Select_User_Highlight.
+    if read_va(0x4856ab, 7) != b"\x74\x05\x83\xff\x04\x75\x60":
+        raise RuntimeError("unrecognized Steam profile navigation")
+    ranges = [(entry, 0x4859d4), (0x4c92e0, 0x4c932e), (0x4d7f20, 0x4d8159), (0x4d81f0, 0x4d8241)]
+    collect_verified_edges(lifter, read_va, sizes, [entry, highlight], ranges, {}, local_only=True)
+
+
+def add_steam_controller_blocks(lifter, read_va, sizes):
+    if 0x57cb00 not in sizes:
+        return
+    # DirectInput callbacks and polling are skipped by the keyboard trace.
+    ranges = [(0x575e50, 0x575e8f), (0x575ef0, 0x5760a7), (0x57b1d0, 0x57b24b),
+              (0x57c5a0, 0x57c666),
+              (0x57c670, 0x57c696), (0x57c6a0, 0x57c73b), (0x57c740, 0x57c958),
+              (0x57c960, 0x57cafd), (0x57cb00, 0x57cbea), (0x57cbf0, 0x57cd85),
+              (0x57d040, 0x57d064), (0x57d070, 0x57d094)]
+    methods = struct.unpack("<9I", read_va(0x6b7a18, 36))
+    expected = (0x57cd30, 0x57cd50, 0x57c960, 0x57c5b0, 0x57c5c0, 0x440f70, 0x440f70, 0x57c970, 0x57c5a0)
+    if methods != expected:
+        raise RuntimeError("unrecognized Steam gamepad vtable")
+    entries = [0x575e50, 0x57c670, 0x57c6a0, 0x57d040, 0x57d070, *methods]
+    collect_verified_edges(lifter, read_va, sizes, entries, ranges, {}, local_only=True)
 
 
 def add_steam_animation_blocks(lifter, read_va, sizes):
@@ -384,6 +435,8 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
             elif module is boot.pe and boot.edition == "steam":
                 add_steam_resource_blocks(lifter, read_va, sizes)
                 add_steam_input_blocks(lifter, read_va, sizes)
+                add_steam_profile_input_blocks(lifter, read_va, sizes)
+                add_steam_controller_blocks(lifter, read_va, sizes)
                 add_steam_animation_blocks(lifter, read_va, sizes)
         for address, length in sorted(sizes.items()):
             if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):

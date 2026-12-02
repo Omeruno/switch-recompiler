@@ -88,7 +88,28 @@ def generate_shaders(assets, out):
                                                *catalog, '};')) + '\n', encoding='ascii')
 
 
-def trace_menu(boot, race, reload_profile=False, navigate_steam_menu=False):
+def load_menu_script(path):
+    keys = {0x01: 0x1b, 0x1c: 0x0d, 0x39: 0x20, 0xc8: 0x26, 0xcb: 0x25, 0xcd: 0x27, 0xd0: 0x28}
+    actions = {}
+    last_frame = -1
+    for line, text in enumerate(path.read_text().splitlines(), 1):
+        if not text.strip():
+            continue
+        try:
+            frame, scan, state = text.split()
+            frame, scan, state = int(frame), int(scan, 16), int(state)
+            if frame < 1 or frame <= last_frame or state not in (0, 1):
+                raise ValueError
+            actions[frame] = (keys[scan], scan, bool(state))
+        except (ValueError, KeyError) as error:
+            raise ValueError(f"{path}:{line} requires ascending frame, supported hex scan code, and 0 or 1") from error
+        last_frame = frame
+    if not actions:
+        raise ValueError(f"{path} has no input events")
+    return actions
+
+
+def trace_menu(boot, race, reload_profile=False, navigate_steam_menu=False, input_script=None):
     if race or reload_profile:
         boot.d3d.vtables = {}
     actions = _DESCENT_KEYS if race else _KEYS
@@ -105,6 +126,8 @@ def trace_menu(boot, race, reload_profile=False, navigate_steam_menu=False):
                                     (651, 0x1b, 0x01)):
                 actions[frame] = (vk, scan, True)
                 actions[frame + 3] = (vk, scan, False)
+    if input_script:
+        actions = input_script
     MenuInput(boot, MenuAudioTrace(boot), actions)
 
     def retain_recent_events(probe, _present, _draws):
@@ -128,16 +151,17 @@ def trace_menu(boot, race, reload_profile=False, navigate_steam_menu=False):
         boot.close_files()
 
 
-def trace_steam_saved_profile(payload, assets, profile):
+def trace_steam_saved_profile(payload, assets, profile, input_script=None):
     with tempfile.TemporaryDirectory(prefix='freakout-profile-trace-') as scratch:
         save = Path(scratch) / 'data/user/profile.pro'
         save.parent.mkdir(parents=True)
         shutil.copyfile(profile, save)
         boot = Boot(*payload, edition='steam', stop_at_winmain=False, assets=assets,
                     save_root=Path(scratch), isolated_saves=True, probe_audio=True,
-                    present_limit=665, frame_after_draw=True, drawn_frame_limit=4096,
+                    present_limit=max(input_script) + 60 if input_script else 665,
+                    frame_after_draw=True, drawn_frame_limit=4096,
                     guest_memory=0x20000000, trace_history=16384)
-        trace_menu(boot, False, navigate_steam_menu=True)
+        trace_menu(boot, False, navigate_steam_menu=True, input_script=input_script)
         if not boot.status.startswith('frame boundary:'):
             raise RuntimeError(f'Steam saved-profile trace stopped at Present #{boot.d3d.present_count}: {boot.status}')
         if not any(event[0] == 'open' and event[1].lower().endswith('profile.pro') and event[3]
@@ -155,6 +179,8 @@ def main():
     args.add_argument('--edition', choices=GAME_EDITIONS, default='demo')
     args.add_argument('--checkpoint', choices=('race', 'menu', 'startup', 'draw', 'texture'))
     args.add_argument('--out', type=Path)
+    args.add_argument('--steam-menu-script', type=Path,
+                      help='replay a saved-profile route using frame, hex scan code and press state')
     options = args.parse_args()
     steam = options.edition == 'steam'
     checkpoint = options.checkpoint or ('startup' if steam else 'menu')
@@ -162,9 +188,12 @@ def main():
         args.error('Steam supports the startup and draw checkpoints')
     if not steam and checkpoint == 'startup':
         args.error('the startup checkpoint is specific to the Steam edition')
+    if options.steam_menu_script and (not steam or checkpoint != 'startup'):
+        args.error('--steam-menu-script requires the Steam startup checkpoint')
     options.out = options.out or HOME / ('generated-steam' if steam else 'generated')
     try:
         payload = load_game_modules(options.exe, options.edition)
+        input_script = load_menu_script(options.steam_menu_script) if options.steam_menu_script else None
     except (OSError, ValueError) as error:
         args.error(str(error))
     options.out.mkdir(parents=True, exist_ok=True)
@@ -186,9 +215,11 @@ def main():
         generate_shaders(assets, options.out)
         if menu:
             profile = boot.asset_path('Data/User/profile.pro') if steam else None
+            if input_script and (not profile or not profile.is_file()):
+                args.error('--steam-menu-script requires Data/User/profile.pro')
             if profile and profile.is_file():
                 with ProcessPoolExecutor(max_workers=1) as workers:
-                    saved_blocks = workers.submit(trace_steam_saved_profile, payload, assets, profile)
+                    saved_blocks = workers.submit(trace_steam_saved_profile, payload, assets, profile, input_script)
                     trace_menu(boot, race)
                     for address, length in saved_blocks.result().items():
                         boot.block_sizes[address] = max(boot.block_sizes.get(address, 0), length)

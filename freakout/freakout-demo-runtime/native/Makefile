@@ -67,7 +67,7 @@ TARGET := FreakOutSteamDiagnostic
 BUILD := build-steam
 GENERATED := generated-steam
 APP_TITLE := FreakOut Extreme Freeride (Steam diagnostic)
-APP_VERSION := 0.1.7
+APP_VERSION := 0.1.8
 endif
 SOURCES := source $(GENERATED)
 INCLUDES := $(GENERATED) ../switch

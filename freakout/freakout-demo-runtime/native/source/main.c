@@ -104,8 +104,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
-#define BUILD_NAME "FreakOut Steam 0.1.7 diagnostic"
-#define LOG_PATH LOG_DIR "/diagnostic-0.1.7.log"
+#define BUILD_NAME "FreakOut Steam 0.1.8 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.8.log"
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"
@@ -136,8 +136,10 @@ static bool poll_switch(Game *game, void *data)
     FoXboxPad xbox = fo_nx_pad(&out->pad);
     if ((xbox.buttons & (FO_XBOX_BACK | FO_XBOX_START)) == (FO_XBOX_BACK | FO_XBOX_START))
         return false;
-    uint8_t keys[256];
-    fo_pad_keyboard(&xbox, keys);
+    game->controller_state = xbox;
+    uint8_t keys[256] = {0};
+    if (!game->controller_acquired)
+        fo_pad_keyboard(&xbox, keys);
     game_keys(game, keys);
     return true;
 }
@@ -202,9 +204,11 @@ int main(void)
     FILE *log = fopen(LOG_PATH, "w");
     Game *game = calloc(1, sizeof *game);
     if (game) {
+        game->controller_enabled = FO_STEAM_EDITION && (padGetButtons(&out.pad) & HidNpadButton_R);
         if (log) {
-            fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\n",
-                    use_gpu ? "deko3d" : "CPU", assets);
+            fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\nInput: %s\n",
+                    use_gpu ? "deko3d" : "CPU", assets,
+                    game->controller_enabled ? "DirectInput controller diagnostic" : "Switch pad to PC keyboard");
             fflush(log);
         }
         bool passed = run(game, assets, log ? log : stdout, 0, present_switch, poll_switch, &out, 2, use_gpu);
@@ -277,7 +281,22 @@ static bool script_frame(Game *game, void *data)
     Script *script = data;
     while (script->active && script->frame <= game->presents) {
         script->keys[script->scan] = script->pressed ? 128 : 0;
-        game_keys(game, script->keys);
+        if (game->controller_enabled) {
+            static const struct { unsigned scan; uint16_t button; } bindings[] = {
+                {FO_DIK_RETURN, FO_XBOX_A}, {FO_DIK_ESCAPE, FO_XBOX_B}, {FO_DIK_SPACE, FO_XBOX_X},
+                {FO_DIK_UP, FO_XBOX_UP}, {FO_DIK_DOWN, FO_XBOX_DOWN},
+                {FO_DIK_LEFT, FO_XBOX_LEFT}, {FO_DIK_RIGHT, FO_XBOX_RIGHT},
+            };
+            for (unsigned i = 0; i < sizeof bindings / sizeof *bindings; ++i) {
+                uint16_t mask = bindings[i].button;
+                if (script->keys[bindings[i].scan])
+                    game->controller_state.buttons |= mask;
+                else
+                    game->controller_state.buttons &= ~mask;
+            }
+        }
+        if (!game->controller_acquired)
+            game_keys(game, script->keys);
         read_input(script);
     }
     return true;
@@ -293,6 +312,8 @@ int main(int argc, char **argv)
     Game *game = calloc(1, sizeof *game);
     if (!game)
         return 1;
+    const char *direct_input = getenv("FREAKOUT_DIRECTINPUT");
+    game->controller_enabled = FO_STEAM_EDITION && direct_input && !strcmp(direct_input, "1");
     Script script = {.fp = argc >= 5 ? fopen(argv[4], "r") : NULL};
     if (argc >= 5 && !script.fp) {
         free(game);

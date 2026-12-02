@@ -466,6 +466,8 @@ bool game_step(Game *game)
         game->cpu.eip = game->window_callbacks[depth].ret;
         return true;
     }
+    if (address == INPUT_ENUM_RETURN)
+        return input_enum_return(game);
     if (address >= API_BASE && !(address & 15) && (address - API_BASE) / 16 < game->import_count) {
         const Import *call = &game->imports[(address - API_BASE) / 16];
         game->calls++;

@@ -12,12 +12,23 @@ make -C native EDITION=steam
 
 `FreakOutSteamDiagnostic.nro` использует проверенные модули Steam и читает ресурсы из
 `switch/FreakOutNative/FreakOut Extreme Freeride/` или `switch/FreakOutSteam/`.
-Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.7.log`. Удержание L при
+Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.8.log`. Удержание L при
 старте выбирает CPU для сравнения с deko3d. Генератор записывает чистый запуск
 до кадра 540. Если в каталоге игры есть `Data/User/profile.pro`, он объединяет
 эту трассу с прогоном сохранённого профиля до кадра 665, включая направления и возврат в меню.
 Обработчик меню включает оба диспетчера клавиш сборки Steam. Для персонажа используются
 деформированные движком вершины и матрицы из соответствующего пути Steam.
+В обработчик сохранённого профиля включены обе ветки, которые меняют подсветку выбора.
+Крестовина и левый стик по умолчанию отправляют стрелки, A подтверждает, B возвращает назад.
+Для прогона DirectInput удерживай R при открытии NRO. Игра получает Nintendo Switch Controller
+с осями, кнопками, крестовиной и диапазонами, которые задаёт сама игра. Строка
+`DirectInput controller acquired` подтверждает подключение. Для Linux тот же режим включается
+переменной `FREAKOUT_DIRECTINPUT=1`.
+
+Чтобы добавить в генерацию отдельную последовательность меню Steam, передай
+`--steam-menu-script /path/to/route.txt`. С сохранённым профилем каждая строка задаёт кадр,
+сканкод в hex и состояние: 1 для нажатия и 0 для отпускания. Сканкоды `c8 cb cd d0`
+соответствуют стрелкам, `1c` подтверждению, `01` возврату и `39` пробелу.
 Совместимые вершинные и пиксельные программы выполняются на GPU. Рендерер отправляет
 исходные потоки вершин и индексов, сохраняя CPU-путь для других программ.
 
@@ -62,7 +73,7 @@ make -C native
 
 ```sh
 cc -O1 -I native/generated -c native/generated/blocks.c -o /tmp/freakout-blocks.o
-cc -O2 -I native/generated -I switch native/source/*.c switch/freakout_messages.c \
+cc -O2 -I native/generated -I switch native/source/*.c switch/freakout_messages.c switch/freakout_pad.c \
   /tmp/freakout-blocks.o -lcrypto -lm -o /tmp/freakout-native
 /tmp/freakout-native /path/to/demo /tmp/freakout-menu.ppm 420 /path/to/menu-input.txt > /tmp/freakout-native.log
 ```

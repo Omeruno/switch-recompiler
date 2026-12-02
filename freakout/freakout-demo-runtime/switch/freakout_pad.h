@@ -25,5 +25,6 @@ typedef struct {
 } FoXboxPad;
 
 void fo_pad_keyboard(const FoXboxPad *pad, uint8_t keys[256]);
+unsigned fo_pad_pov(const FoXboxPad *pad);
 
 #endif

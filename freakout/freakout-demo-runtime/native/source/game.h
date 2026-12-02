@@ -4,11 +4,12 @@
 #include <stdio.h>
 #include "cpu.h"
 #include "freakout_messages.h"
+#include "freakout_pad.h"
 
 enum {
     LOW_SIZE = FO_GUEST_MEMORY, RUNTIME_BASE = 0x7c340000, RUNTIME_SIZE = 0xe0000,
     API_BASE = 0x100000, CTOR_GATE = 0xff000, WINDOW_RETURN = 0xff010, THREAD_RETURN = 0xff020,
-    AUDIO_RETURN = 0xff030,
+    AUDIO_RETURN = 0xff030, INPUT_ENUM_RETURN = 0xff040,
     PE_BASE = 0x400000,
     STACK = 0xbe0000, BSS = 0xa00000, COMMAND = BSS + 0x100, ARGV = BSS + 0x180,
     CRT_IOB = BSS + 0x900, CRT_FILE_SIZE = 32,
@@ -140,6 +141,14 @@ typedef struct {
     float *depth_pixels;
     uint32_t input, input_refs, keyboard, mouse, key_size, mouse_size;
     bool key_acquired, mouse_acquired;
+    uint32_t controller, controller_refs, controller_size;
+    bool controller_enabled, controller_acquired;
+    FoXboxPad controller_state;
+    struct {
+        CPU caller;
+        uint32_t callback, context, data, stride, count, index, pop;
+    } input_enum;
+    struct { int32_t minimum, maximum; uint32_t dead_zone; bool has_range; } controller_axes[5];
     uint8_t keys[256], virtual_keys[256];
 } Game;
 
@@ -176,6 +185,7 @@ uint32_t surface_bytes(const Surface *s);
 uint32_t *decode_texture(Game *g, const Surface *s);
 bool d3dx_load_surface(Game *g);
 void game_keys(Game *g, const uint8_t keys[256]);
+bool input_enum_return(Game *g);
 bool audio_bank_dispatch(Game *g, const Import *call);
 void audio_bank_close(Game *g);
 bool audio_output_open(Game *g);
