@@ -220,6 +220,7 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 
 # The generated translation unit contains thousands of tiny dispatch blocks.
 blocks.o: CFLAGS += -O1 -g0
+blocks-part-%.o: CFLAGS += -O1 -g0
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

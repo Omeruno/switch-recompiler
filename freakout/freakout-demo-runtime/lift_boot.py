@@ -1,4 +1,6 @@
 """Lift executed Windows startup blocks and compare x86 with ARM64."""
+from collections import defaultdict
+import json
 import re
 import struct
 import sys
@@ -7,6 +9,7 @@ from pathlib import Path
 from window_probe import WINDOW_RETURN
 from thread_probe import THREAD_RETURN
 from trace_boot import GAME_EDITIONS, GATE, IMAGE_BASE, LOW_MEMORY, Boot, load_game_modules
+from static_coverage import extend_static_coverage
 
 LOW_SIZE = LOW_MEMORY
 RUNTIME_BASE = 0x7C340000
@@ -435,11 +438,22 @@ def add_steam_animation_blocks(lifter, read_va, sizes):
                                [(selector + 7, table)], {selector: targets})
 
 
-def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY):
+def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY,
+         static_coverage=False):
     sys.path.insert(0, str(upstream / "tools/lift"))
     from lift32_cpu import Lifter
     routines = []
     skipped = []
+    coverage = {}
+    native_entries = set()
+    if static_coverage:
+        # The existing loader binds game imports to C++ DLL exports and a few CRT routines.
+        native_entries.update(boot.crt_guest.values())
+        native_entries.update(boot.cpp_exports[imp.name.decode('ascii')]
+                              for group in boot.pe.DIRECTORY_ENTRY_IMPORT
+                              if group.dll.lower() == b'msvcp71.dll'
+                              for imp in group.imports
+                              if imp.name and imp.name.decode('ascii') in boot.cpp_exports)
     for module in (boot.pe, boot.crt, boot.cpp):
         base = module.OPTIONAL_HEADER.ImageBase
         end = base + module.OPTIONAL_HEADER.SizeOfImage
@@ -464,6 +478,9 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 add_steam_profile_input_blocks(lifter, read_va, sizes)
                 add_steam_controller_blocks(lifter, read_va, sizes)
                 add_steam_animation_blocks(lifter, read_va, sizes)
+        if static_coverage:
+            coverage[f'{base:#010x}'] = extend_static_coverage(module, lifter, read_va, sizes,
+                                                             sorted(native_entries))
         for address, length in sorted(sizes.items()):
             if not base <= address < end or (address == boot.winmain_address and boot.stop_at_winmain):
                 continue
@@ -536,32 +553,11 @@ static {index_type} game_index[{game_span}], runtime_index[{crt_span}];
         boundary += "\n        if (count && (c->eip == FO_SKIN_DEFORM || c->eip == FO_SKIN_MATRICES)) return c->eip;"
     own_main = "int main(void) { return 0; }" if standalone else ""
     winmain_state = "static unsigned seen_winmain;" if not boot.stop_at_winmain else ""
-    (out / "blocks.c").write_text("""#include "cpu.h"
-#include <stddef.h>
-#include <stdlib.h>
-
-_Static_assert(offsetof(CPU, st) == 64 && offsetof(CPU, fpu_top) == 128, "CPU x87 layout changed");
-_Static_assert(sizeof(CPU) <= 0x1000, "CPU state exceeds its guest page");
-""" + own_main + """
-
-static uint8_t *low_mem;
-static uint8_t *runtime_mem;
-""" + winmain_state + """
-uint32_t g_image_delta;
-
-uint8_t *guest_pointer(uint32_t address)
-{
-    if (address < FO_GUEST_MEMORY)
-        return low_mem + address;
-    if (address >= 0x7C340000u && address < 0x7C420000u)
-        return runtime_mem + (address - 0x7C340000u);
-    __builtin_trap();
-}
-static void dispatch(CPU *c, uint32_t target) { c->eip = target; }
+    block_helpers = """static inline void dispatch(CPU *c, uint32_t target) { c->eip = target; }
 #define dispatch_jmp dispatch
 
 /* CPUID profile used by the reference Unicorn x86 run. */
-static void guest_cpuid(CPU *c)
+static inline void guest_cpuid(CPU *c)
 {
     switch (c->eax) {
     case 0:
@@ -584,7 +580,46 @@ static void guest_cpuid(CPU *c)
     }
 }
 
-""" + "\n".join(body for _, body in routines) + """
+"""
+    if static_coverage:
+        chunks = defaultdict(list)
+        for address, body in routines:
+            chunks[address >> 16].append(body.removeprefix('static '))
+        parts = {out / f'blocks-part-{group:04x}.c': '\n'.join(group_bodies)
+                 for group, group_bodies in chunks.items()}
+        blocks = '\n'.join(f'void L_{address:08X}(CPU *c);' for address, _ in routines)
+    else:
+        parts = {}
+        blocks = block_helpers + "\n".join(body for _, body in routines)
+    for existing in out.glob('blocks-part-*.c'):
+        if existing not in parts:
+            existing.unlink()
+    for path, body in parts.items():
+        path.write_text('#include "cpu.h"\n#include <stdlib.h>\n\n' + block_helpers + body + '\n')
+
+    (out / "blocks.c").write_text("""#include "cpu.h"
+#include <stddef.h>
+#include <stdlib.h>
+
+_Static_assert(offsetof(CPU, st) == 64 && offsetof(CPU, fpu_top) == 128, "CPU x87 layout changed");
+_Static_assert(sizeof(CPU) <= 0x1000, "CPU state exceeds its guest page");
+""" + own_main + """
+
+static uint8_t *low_mem;
+static uint8_t *runtime_mem;
+""" + winmain_state + """
+uint32_t g_image_delta;
+
+uint8_t *guest_pointer(uint32_t address)
+{
+    if (address < FO_GUEST_MEMORY)
+        return low_mem + address;
+    if (address >= 0x7C340000u && address < 0x7C420000u)
+        return runtime_mem + (address - 0x7C340000u);
+    __builtin_trap();
+}
+
+""" + blocks + """
 struct Block { uint32_t address; void (*run)(CPU *); };
 static const struct Block blocks[] = {
 """ + entries + """
@@ -639,6 +674,8 @@ int has_block(uint32_t address)
     return lookup(address) != NULL;
 }
 """)
+    if static_coverage:
+        (out / 'static-coverage.json').write_text(json.dumps(coverage, indent=2) + '\n')
     print(f"{len(routines)} startup blocks generated; {len(skipped)} visibly unsupported instructions.")
     for address, mnemonic, line in skipped[:20]:
         print(f"{address:#x}: {mnemonic} {line}")

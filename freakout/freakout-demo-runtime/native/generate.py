@@ -181,6 +181,8 @@ def main():
     args.add_argument('--out', type=Path)
     args.add_argument('--steam-menu-script', type=Path, action='append', default=[],
                       help='add a saved-profile route to the standard traces (repeatable)')
+    args.add_argument('--steam-static-coverage', action='store_true',
+                      help='expand reachable x86 control flow and write static-coverage.json')
     options = args.parse_args()
     steam = options.edition == 'steam'
     checkpoint = options.checkpoint or ('startup' if steam else 'menu')
@@ -190,6 +192,8 @@ def main():
         args.error('the startup checkpoint is specific to the Steam edition')
     if options.steam_menu_script and (not steam or checkpoint != 'startup'):
         args.error('--steam-menu-script requires the Steam startup checkpoint')
+    if options.steam_static_coverage and (not steam or checkpoint != 'startup'):
+        args.error('--steam-static-coverage requires the Steam startup checkpoint')
     options.out = options.out or HOME / ('generated-steam' if steam else 'generated')
     try:
         payload = load_game_modules(options.exe, options.edition)
@@ -255,7 +259,7 @@ def main():
                  'clear': [event for event in boot.d3d.events if event[0] == 'Clear']}
     (options.out / 'reference.json').write_text(json.dumps(reference, indent=2) + '\n')
     emit(boot, options.pcrecomp.resolve(), options.out, standalone=False, close_local_branches=menu or steam,
-         native_memory=0x0c000000 if menu or steam else 0x08000000)
+         native_memory=0x0c000000 if menu or steam else 0x08000000, static_coverage=options.steam_static_coverage)
 
 
 if __name__ == '__main__':
