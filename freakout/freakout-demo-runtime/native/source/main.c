@@ -104,8 +104,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
-#define BUILD_NAME "FreakOut Steam 0.1.8 diagnostic"
-#define LOG_PATH LOG_DIR "/diagnostic-0.1.8.log"
+#define BUILD_NAME "FreakOut Steam 0.1.9 diagnostic"
+#define LOG_PATH LOG_DIR "/diagnostic-0.1.9.log"
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"
@@ -204,11 +204,11 @@ int main(void)
     FILE *log = fopen(LOG_PATH, "w");
     Game *game = calloc(1, sizeof *game);
     if (game) {
-        game->controller_enabled = FO_STEAM_EDITION && (padGetButtons(&out.pad) & HidNpadButton_R);
+        game->controller_enabled = FO_STEAM_EDITION && !(padGetButtons(&out.pad) & HidNpadButton_R);
         if (log) {
             fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\nInput: %s\n",
                     use_gpu ? "deko3d" : "CPU", assets,
-                    game->controller_enabled ? "DirectInput controller diagnostic" : "Switch pad to PC keyboard");
+                    game->controller_enabled ? "Nintendo Switch Controller via DirectInput" : "Switch pad to PC keyboard");
             fflush(log);
         }
         bool passed = run(game, assets, log ? log : stdout, 0, present_switch, poll_switch, &out, 2, use_gpu);
@@ -259,44 +259,80 @@ static bool save_ppm(const Game *game, const char *path)
 
 typedef struct {
     FILE *fp;
-    unsigned frame, scan;
-    bool pressed, active;
+    unsigned frame, control;
+    int value;
+    enum { SCRIPT_KEY, SCRIPT_BUTTON, SCRIPT_STICK, SCRIPT_TRIGGER } kind;
+    bool active;
+    FoXboxPad pad;
     uint8_t keys[256];
 } Script;
 
 static void read_input(Script *script)
 {
-    if (!script->fp) {
-        script->active = false;
+    char name[16], *end;
+    script->active = false;
+    if (!script->fp || fscanf(script->fp, "%u %15s %d", &script->frame, name, &script->value) != 3)
         return;
+    const char *number = name;
+    unsigned max_control = 255;
+    int minimum = 0, maximum = 1;
+    script->kind = SCRIPT_KEY;
+    if (name[1] == ':') {
+        number += 2;
+        switch (name[0]) {
+        case 'p': script->kind = SCRIPT_BUTTON; max_control = UINT16_MAX; break;
+        case 's': script->kind = SCRIPT_STICK; max_control = 3; minimum = INT16_MIN; maximum = INT16_MAX; break;
+        case 't': script->kind = SCRIPT_TRIGGER; max_control = 1; maximum = UINT8_MAX; break;
+        default: return;
+        }
     }
-    unsigned pressed;
-    script->active = fscanf(script->fp, "%u %x %u", &script->frame, &script->scan, &pressed) == 3 &&
-                     script->scan < 256 && pressed <= 1;
-    script->pressed = script->active && pressed;
+    unsigned long control = strtoul(number, &end, 16);
+    script->active = end != number && !*end && control <= max_control &&
+                     script->value >= minimum && script->value <= maximum;
+    script->control = control;
 }
 
 static bool script_frame(Game *game, void *data)
 {
     Script *script = data;
+    static const struct { unsigned scan; uint16_t button; } bindings[] = {
+        {FO_DIK_RETURN, FO_XBOX_A}, {FO_DIK_ESCAPE, FO_XBOX_B}, {FO_DIK_SPACE, FO_XBOX_X},
+        {FO_DIK_UP, FO_XBOX_UP}, {FO_DIK_DOWN, FO_XBOX_DOWN},
+        {FO_DIK_LEFT, FO_XBOX_LEFT}, {FO_DIK_RIGHT, FO_XBOX_RIGHT},
+    };
     while (script->active && script->frame <= game->presents) {
-        script->keys[script->scan] = script->pressed ? 128 : 0;
-        if (game->controller_enabled) {
-            static const struct { unsigned scan; uint16_t button; } bindings[] = {
-                {FO_DIK_RETURN, FO_XBOX_A}, {FO_DIK_ESCAPE, FO_XBOX_B}, {FO_DIK_SPACE, FO_XBOX_X},
-                {FO_DIK_UP, FO_XBOX_UP}, {FO_DIK_DOWN, FO_XBOX_DOWN},
-                {FO_DIK_LEFT, FO_XBOX_LEFT}, {FO_DIK_RIGHT, FO_XBOX_RIGHT},
-            };
-            for (unsigned i = 0; i < sizeof bindings / sizeof *bindings; ++i) {
-                uint16_t mask = bindings[i].button;
-                if (script->keys[bindings[i].scan])
-                    game->controller_state.buttons |= mask;
-                else
-                    game->controller_state.buttons &= ~mask;
-            }
+        unsigned control = script->control;
+        switch (script->kind) {
+        case SCRIPT_KEY:
+            script->keys[control] = script->value ? 128 : 0;
+            break;
+        case SCRIPT_BUTTON:
+            if (script->value)
+                script->pad.buttons |= control;
+            else
+                script->pad.buttons &= ~control;
+            break;
+        case SCRIPT_STICK: {
+            int16_t *axes[] = {&script->pad.lx, &script->pad.ly, &script->pad.rx, &script->pad.ry};
+            *axes[control] = script->value;
+            break;
         }
-        if (!game->controller_acquired)
-            game_keys(game, script->keys);
+        case SCRIPT_TRIGGER:
+            *(control ? &script->pad.right_trigger : &script->pad.left_trigger) = script->value;
+            break;
+        }
+        game->controller_state = script->pad;
+        for (unsigned i = 0; i < sizeof bindings / sizeof *bindings; ++i) {
+            if (script->keys[bindings[i].scan])
+                game->controller_state.buttons |= bindings[i].button;
+        }
+        if (!game->controller_acquired) {
+            uint8_t keys[256];
+            fo_pad_keyboard(&script->pad, keys);
+            for (unsigned i = 0; i < sizeof keys; ++i)
+                keys[i] |= script->keys[i];
+            game_keys(game, keys);
+        }
         read_input(script);
     }
     return true;
@@ -313,7 +349,7 @@ int main(int argc, char **argv)
     if (!game)
         return 1;
     const char *direct_input = getenv("FREAKOUT_DIRECTINPUT");
-    game->controller_enabled = FO_STEAM_EDITION && direct_input && !strcmp(direct_input, "1");
+    game->controller_enabled = FO_STEAM_EDITION && (!direct_input || !strcmp(direct_input, "1"));
     Script script = {.fp = argc >= 5 ? fopen(argv[4], "r") : NULL};
     if (argc >= 5 && !script.fp) {
         free(game);

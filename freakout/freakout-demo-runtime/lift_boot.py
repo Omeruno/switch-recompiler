@@ -374,6 +374,31 @@ def add_steam_profile_input_blocks(lifter, read_va, sizes):
         raise RuntimeError("unrecognized Steam profile navigation")
     ranges = [(entry, 0x4859d4), (0x4c92e0, 0x4c932e), (0x4d7f20, 0x4d8159), (0x4d81f0, 0x4d8241)]
     collect_verified_edges(lifter, read_va, sizes, [entry, highlight], ranges, {}, local_only=True)
+    if read_va(0x45257d, 6) != b"\x0f\x85\x8d\x00\x00\x00":
+        raise RuntimeError("unrecognized Steam profile confirmation popup")
+    # A nonzero selection builds the Select/Cancel prompt in Single_Input_Popup.
+    # Include the profile lookup, timed text updates, and list widget input and teardown.
+    list_widget = 0x6b3fa0
+    destroy, handle_input = struct.unpack("<II", read_va(list_widget, 4) + read_va(list_widget + 16, 4))
+    if (destroy, handle_input) != (0x4d7310, 0x4d71d0):
+        raise RuntimeError("unrecognized Steam profile list widget")
+    popup_event, dispatch, table = 0x4890a0, 0x48919e, 0x489220
+    if read_va(dispatch, 7) != b"\xff\x24\x85" + struct.pack("<I", table):
+        raise RuntimeError("unrecognized Steam profile popup dispatch")
+    targets = struct.unpack("<5I", read_va(table, 20))
+    if any(not dispatch + 7 <= target < table for target in targets):
+        raise RuntimeError("invalid Steam profile popup table")
+    ranges = [(0x4302d0, 0x4303d3), (0x435090, 0x435266), (0x43f212, 0x43f4ce),
+              (0x452610, 0x45270f), (0x452d01, 0x452d28),
+              (0x454af0, 0x454b35), (0x477a40, 0x477c14),
+              (0x486ed0, 0x48721f), (0x4874a0, 0x4876c6), (0x4876d0, 0x487dc8),
+              (0x48863c, 0x4886b3), (0x488951, 0x488c66), (0x488c70, 0x489096), (popup_event, table),
+              (0x4c2890, 0x4c28b0), (0x4cc310, 0x4cc3ef), (0x4d3d50, 0x4d3d57), (0x4d55f0, 0x4d5801),
+              (0x4d5a20, 0x4d5a6e), (0x4d71d0, 0x4d728b), (0x4d7290, 0x4d7303),
+              (0x4d7310, 0x4d732e), (0x4d8250, 0x4d8304), (0x534a60, 0x534aa5),
+              (0x582a40, 0x582caa), (0x584510, 0x584538), (0x5bc750, 0x5bc7a4)]
+    pending = [0x452610, 0x48863c, 0x488b7b, 0x4cc310, 0x4d5a20, handle_input, destroy, popup_event]
+    collect_verified_edges(lifter, read_va, sizes, pending, ranges, {dispatch: targets}, local_only=True)
 
 
 def add_steam_controller_blocks(lifter, read_va, sizes):

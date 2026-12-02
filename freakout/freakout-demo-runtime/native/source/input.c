@@ -7,7 +7,10 @@
 #define BAD_FORMAT 0x80070057u
 #define NOT_ACQUIRED 0x8007000cu
 
-enum { PAD_STATE_BYTES = 272, INSTANCE_BYTES = 580, OBJECT_BYTES = 312 };
+enum {
+    PAD_STATE_BYTES = 272, INSTANCE_BYTES = 580, OBJECT_BYTES = 312,
+    AXIS_COUNT = 5, BUTTON_COUNT = 12, POV_COUNT = 1,
+};
 static const uint8_t pad_guid[16] = {
     0x53,0x77,0x69,0x74,0x63,0x68,0x46,0x4f,0x82,0x6a,0xd4,0x09,0xca,0xca,0x10,0x01,
 };
@@ -75,27 +78,42 @@ static bool enumerate_controller(Game *g, uint32_t type, uint32_t callback)
     return call_enum(g);
 }
 
-static bool enumerate_axes(Game *g, uint32_t callback, uint32_t context, unsigned filter)
+static void input_object(uint32_t address, unsigned guid, unsigned offset, unsigned type,
+                         const char *name, unsigned usage_page, unsigned usage)
+{
+    static const uint8_t guid_suffix[] = {0xf3,0xc9,0xcf,0x11,0xbf,0xc7,0x44,0x45,0x53,0x54,0,0};
+    wr32(address, OBJECT_BYTES);
+    wr32(address + 4, 0xa36d0200u | guid);
+    memcpy(guest_pointer(address + 8), guid_suffix, sizeof guid_suffix);
+    wr32(address + 20, offset);
+    wr32(address + 24, type);
+    memcpy(guest_pointer(address + 32), name, strlen(name) + 1);
+    wr16(address + 308, usage_page);
+    wr16(address + 310, usage);
+}
+
+static bool enumerate_objects(Game *g, uint32_t callback, uint32_t context, unsigned filter)
 {
     static const uint16_t ids[] = {0xe0, 0xe1, 0xe2, 0xf4, 0xf5};
     static const char *names[] = {"X", "Y", "Z", "Rx", "Ry"};
-    static const uint8_t guid_suffix[] = {0xf3,0xc9,0xcf,0x11,0xbf,0xc7,0x44,0x45,0x53,0x54,0,0};
-    if (filter && !(filter & 2))
+    unsigned axes = !filter || (filter & 2) ? AXIS_COUNT : 0;
+    unsigned buttons = !filter || (filter & 4) ? BUTTON_COUNT : 0;
+    unsigned pov = !filter || (filter & 16) ? POV_COUNT : 0;
+    unsigned count = axes + buttons + pov;
+    if (!count)
         return result(g, 0, 16);
-    uint32_t data = begin_enum(g, callback, context, OBJECT_BYTES, sizeof ids / sizeof *ids, 16);
+    uint32_t data = begin_enum(g, callback, context, OBJECT_BYTES, count, 16);
     if (!data)
         return result(g, BAD_FORMAT, 16);
-    for (unsigned i = 0; i < sizeof ids / sizeof *ids; i++) {
-        uint32_t item = data + i * OBJECT_BYTES;
-        wr32(item, OBJECT_BYTES);
-        wr32(item + 4, 0xa36d02u << 8 | ids[i]);
-        memcpy(guest_pointer(item + 8), guid_suffix, sizeof guid_suffix);
-        wr32(item + 20, i * 4);
-        wr32(item + 24, i << 8 | 2);
-        memcpy(guest_pointer(item + 32), names[i], strlen(names[i]) + 1);
-        wr16(item + 308, 1);
-        wr16(item + 310, 0x30 + i);
+    for (unsigned i = 0; i < axes; i++)
+        input_object(data + i * OBJECT_BYTES, ids[i], i * 4, i << 8 | 2, names[i], 1, 0x30 + i);
+    for (unsigned i = 0; i < buttons; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "Button %u", i + 1);
+        input_object(data + (axes + i) * OBJECT_BYTES, 0xf0, 48 + i, i << 8 | 4, name, 9, i + 1);
     }
+    if (pov)
+        input_object(data + (axes + buttons) * OBJECT_BYTES, 0xf2, 32, 16, "D-Pad", 1, 0x39);
     return call_enum(g);
 }
 
@@ -149,14 +167,15 @@ static bool controller_state(Game *g, unsigned bytes, uint32_t address)
     if (!out || bytes != PAD_STATE_BYTES || g->controller_size != bytes)
         return result(g, BAD_FORMAT, 12);
     const FoXboxPad *pad = &g->controller_state;
+    int right_y = pad->ry == INT16_MIN ? INT16_MAX : -pad->ry;
     const int axes[] = {pad->lx, pad->ly == INT16_MIN ? INT16_MAX : -pad->ly,
-                        (pad->left_trigger - pad->right_trigger) * 128,
-                        pad->rx, pad->ry == INT16_MIN ? INT16_MAX : -pad->ry};
+                        (pad->left_trigger - pad->right_trigger) * 128, pad->rx, right_y};
     uint32_t state[PAD_STATE_BYTES / 4] = {0};
     for (unsigned i = 0; i < sizeof axes / sizeof *axes; i++)
         state[i] = axis_value(g, i, axes[i]);
-    // The game's older joystick decoder treats Rz and slider 0 as unsigned pedals.
-    state[5] = state[6] = 32768;
+    // The Steam game's older controller decoder reads the right stick from Rz and slider 0.
+    state[5] = pad->rx + 32768;
+    state[6] = right_y + 32768;
     state[8] = fo_pad_pov(pad);
     state[9] = state[10] = state[11] = UINT32_MAX;
     static const uint16_t buttons[] = {
@@ -166,6 +185,8 @@ static bool controller_state(Game *g, unsigned bytes, uint32_t address)
     uint8_t *pressed = (uint8_t *)state + 48;
     for (unsigned i = 0; i < sizeof buttons / sizeof *buttons; i++)
         pressed[i] = pad->buttons & buttons[i] ? 0x80 : 0;
+    pressed[10] = pad->left_trigger > 127 ? 0x80 : 0;
+    pressed[11] = pad->right_trigger > 127 ? 0x80 : 0;
     memcpy(out, state, bytes);
     return result(g, 0, 12);
 }
@@ -183,9 +204,9 @@ static bool controller_call(Game *g, const char *name, uint32_t b)
         return result(g, g->controller_refs, 4);
     }
     if (IS("EnumObjects"))
-        return enumerate_axes(g, b, arg(g, 2), arg(g, 3));
+        return enumerate_objects(g, b, arg(g, 2), arg(g, 3));
     if (IS("GetCapabilities")) {
-        const uint32_t caps[] = {44, 1, 0x00010215u, 5, 10, 1, 0, 0, 0, 0, 0};
+        const uint32_t caps[] = {44, 1, 0x00010215u, AXIS_COUNT, BUTTON_COUNT, POV_COUNT, 0, 0, 0, 0, 0};
         void *out = b ? game_bytes(g, b, sizeof caps) : NULL;
         if (!out || rd32(b) != sizeof caps)
             return result(g, BAD_FORMAT, 8);
