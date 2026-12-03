@@ -72,7 +72,7 @@ ifeq ($(STEAM_GPU),1)
 TARGET := FreakOutSteamGpu
 BUILD := build-steam-gpu
 APP_TITLE := FreakOut Extreme Freeride (Steam GPU test)
-APP_VERSION := 0.1.16
+APP_VERSION := 0.1.17
 CFLAGS += -DFO_STEAM_GPU_TEST=1
 endif
 endif
@@ -101,7 +101,7 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))) freakout_pad.c freakout_messages.c
+CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))) freakout_pad.c freakout_messages.c freakout_texture.c
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))

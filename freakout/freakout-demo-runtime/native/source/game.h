@@ -14,7 +14,7 @@ enum {
     STACK = 0xbe0000, BSS = 0xa00000, COMMAND = BSS + 0x100, ARGV = BSS + 0x180,
     CRT_IOB = BSS + 0x900, CRT_FILE_SIZE = 32,
     HEAP_START = 0x01000000, RESOURCE_HEAP_START = 0x07000000, MAX_IMPORTS = 4096, MAX_SPANS = 131072,
-    MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, MAX_MIPS = 13,
+    MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, LOCK_CACHE_SIZE = 64, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, MAX_MIPS = 13,
     MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, MAX_WAIT = 64, MAX_PROGRAMS = 256, MAX_SURFACES = 32,
 };
 
@@ -57,8 +57,16 @@ typedef struct {
     uint32_t handle, refs, bytes, data, usage, format, pool, kind, lock_start, lock_size;
     bool locked;
 } Buffer;
-typedef struct { uint32_t handle, refs, bytes, data, kind; } Program;
-enum { D3D_COLOR_WRITE_ENABLE = 168 };
+typedef struct {
+    uint32_t handle, refs, bytes, data, kind;
+    int source_index;
+    uint8_t digest[32];
+} Program;
+enum {
+    D3D_COLOR_WRITE_ENABLE = 168, D3D_BLEND_OP = 171, D3D_BLEND_FACTOR = 193,
+    D3D_SEPARATE_ALPHA_BLEND = 206, D3D_SRC_BLEND_ALPHA = 207,
+    D3D_DST_BLEND_ALPHA = 208, D3D_BLEND_OP_ALPHA = 209,
+};
 
 typedef struct {
     uint8_t *low, *runtime;
@@ -120,6 +128,7 @@ typedef struct {
     struct { uint32_t stack, ret; } window_callbacks[8];
     unsigned window_depth, idle_polls;
     struct { uint32_t address, depth; unsigned owner; } locks[MAX_LOCKS];
+    uint8_t lock_cache[LOCK_CACHE_SIZE];
     struct { uint32_t count, max; } semaphores[MAX_SEMAPHORES];
     uint32_t random, cursor_count, window_count, window_proc;
     uint32_t d3d, d3d_refs, device, device_refs, backbuffer, depth_buffer;
@@ -203,6 +212,7 @@ bool d3d_dispatch(Game *game, const Import *call);
 bool program_dispatch(Game *g, const Import *call);
 const void *program_data(Game *g, uint32_t handle, size_t *bytes);
 int program_source_index(Game *g, uint32_t handle);
+bool program_matches(Game *game, uint32_t handle, size_t bytes, const uint8_t digest[32]);
 void program_clear_declaration(Game *g);
 bool d3dx_math_dispatch(Game *g, const char *name);
 bool d3dx_image_dispatch(Game *g, const char *name);

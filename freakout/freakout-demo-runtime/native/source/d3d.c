@@ -78,7 +78,18 @@ static bool root(Game *g, const char *name)
         g->depth = (Surface){.format = p[10], .usage = 2, .width = p[0], .height = p[1], .refs = 1};
         g->color_target = g->backbuffer;
         g->depth_target = g->depth_buffer;
+        g->raster[7] = p[9] != 0;
+        g->raster[14] = 1;
+        g->raster[19] = g->raster[D3D_SRC_BLEND_ALPHA] = 2;
+        g->raster[20] = g->raster[D3D_DST_BLEND_ALPHA] = 1;
+        g->raster[22] = 3;
+        g->raster[23] = 4;
+        g->raster[25] = 8;
+        g->raster[D3D_BLEND_OP] = g->raster[D3D_BLEND_OP_ALPHA] = 1;
+        g->raster[D3D_BLEND_FACTOR] = UINT32_MAX;
         g->raster[D3D_COLOR_WRITE_ENABLE] = 15;
+        const uint32_t viewport[6] = {0, 0, p[0], p[1], 0, 0x3f800000u};
+        memcpy(g->viewport, viewport, sizeof viewport);
         ++g->back.refs;
         if (g->depth_buffer)
             ++g->depth.refs;
@@ -277,6 +288,7 @@ static bool unlock(Game *g, Surface *s, unsigned level, unsigned pop)
     s->locked = false;
     free(s->decoded);
     s->decoded = NULL;
+    s->gpu_generation = ++g->texture_generation;
     if (block_bytes(s->format)) {
         ++g->uploads;
 #ifdef __SWITCH__

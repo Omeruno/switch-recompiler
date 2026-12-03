@@ -310,22 +310,40 @@ static uint32_t sample(const Game *g, unsigned slot, const Surface *t, const uin
     return filter_pair(top, bottom, fy);
 }
 
+static bool ensure_decoded_texture(Game *g, Surface *surface)
+{
+    if (!surface->decoded)
+        surface->decoded = decode_texture(g, surface);
+    return surface->decoded != NULL;
+}
+
 static Surface *texture_at(Game *g, unsigned slot)
 {
     uint32_t handle = g->texture_slots[slot];
     for (unsigned i = 0; handle && i < MAX_TEXTURES; ++i) {
         if (g->textures[i].handle == handle) {
             Surface *surface = &g->textures[i].mip[0];
-            if (!surface->decoded) {
-                surface->decoded = decode_texture(g, surface);
-                if (surface->decoded)
-                    surface->gpu_generation = ++g->texture_generation;
-            }
-            return surface->decoded ? surface : NULL;
+#ifdef __SWITCH__
+            if (g->gpu && gpu_uses_compressed_texture(surface))
+                return surface->data ? surface : NULL;
+#endif
+            return ensure_decoded_texture(g, surface) ? surface : NULL;
         }
     }
     return NULL;
 }
+
+#ifdef __SWITCH__
+static bool decode_draw_textures(Game *g, Surface *fixed, const ShaderDraw *draw)
+{
+    if (fixed)
+        return ensure_decoded_texture(g, fixed);
+    for (unsigned i = 0; i < 16; ++i)
+        if (draw->textures[i] && !texture_at(g, i))
+            return false;
+    return true;
+}
+#endif
 
 static ShaderVec shade_sample(void *context, unsigned slot, ShaderVec uv)
 {
@@ -497,7 +515,8 @@ static uint32_t modulate(uint32_t color, const Vertex a, const Vertex b, const V
     return out;
 }
 
-static unsigned blend_factor(unsigned code, unsigned src, unsigned dst, unsigned src_alpha, unsigned dst_alpha)
+static unsigned blend_factor(unsigned code, unsigned src, unsigned dst, unsigned src_alpha,
+                             unsigned dst_alpha, unsigned constant, bool alpha)
 {
     switch (code) {
     case 1: return 0;
@@ -510,7 +529,10 @@ static unsigned blend_factor(unsigned code, unsigned src, unsigned dst, unsigned
     case 8: return 255 - dst_alpha;
     case 9: return dst;
     case 10: return 255 - dst;
-    default: return src_alpha < 255 - dst_alpha ? src_alpha : 255 - dst_alpha;
+    case 11: return alpha ? 255 : src_alpha < 255 - dst_alpha ? src_alpha : 255 - dst_alpha;
+    case 14: return constant;
+    case 15: return 255 - constant;
+    default: return 0;
     }
 }
 
@@ -519,10 +541,24 @@ static uint32_t blend(const Game *g, uint32_t src, uint32_t dst)
     uint32_t packed = 0;
     for (unsigned shift = 0; shift < 32; shift += 8) {
         unsigned a = src >> shift & 255, b = dst >> shift & 255;
-        unsigned sa = blend_factor(g->raster[19], a, b, src >> 24, dst >> 24);
-        unsigned sb = blend_factor(g->raster[20], a, b, src >> 24, dst >> 24);
-        unsigned value = (a * sa + b * sb) / 255;
-        packed |= (value > 255 ? 255 : value) << shift;
+        bool alpha = shift == 24;
+        bool separate = alpha && g->raster[D3D_SEPARATE_ALPHA_BLEND];
+        unsigned op = g->raster[separate ? D3D_BLEND_OP_ALPHA : D3D_BLEND_OP];
+        unsigned constant_shift = shift == 0 ? 16 : shift == 16 ? 0 : shift;
+        unsigned constant = g->raster[D3D_BLEND_FACTOR] >> constant_shift & 255;
+        unsigned sa = blend_factor(g->raster[separate ? D3D_SRC_BLEND_ALPHA : 19],
+                                   a, b, src >> 24, dst >> 24, constant, alpha);
+        unsigned sb = blend_factor(g->raster[separate ? D3D_DST_BLEND_ALPHA : 20],
+                                   a, b, src >> 24, dst >> 24, constant, alpha);
+        int value;
+        switch (op) {
+        case 2: value = ((int)(a * sa) - (int)(b * sb)) / 255; break;
+        case 3: value = ((int)(b * sb) - (int)(a * sa)) / 255; break;
+        case 4: value = a < b ? a : b; break;
+        case 5: value = a > b ? a : b; break;
+        default: value = (a * sa + b * sb) / 255; break;
+        }
+        packed |= (uint32_t)(value > 255 ? 255 : value < 0 ? 0 : value) << shift;
     }
     return packed;
 }
@@ -530,10 +566,12 @@ static uint32_t blend(const Game *g, uint32_t src, uint32_t dst)
 static Vertex viewport_vertex(const Game *g, const ClipVertex *input, float scale, bool programmable)
 {
     const float *p = input->position;
-    float inv = 1.0f / p[3];
+    float inv = 1.0f / p[3], near, far;
+    memcpy(&near, &g->viewport[4], sizeof near);
+    memcpy(&far, &g->viewport[5], sizeof far);
     Vertex out = {.x = (g->viewport[0] + (p[0] * inv * 0.5f + 0.5f) * g->viewport[2]) * scale,
                   .y = (g->viewport[1] + (0.5f - p[1] * inv * 0.5f) * g->viewport[3]) * scale,
-                  .z = p[2] * inv, .inv_w = inv, .u = input->u, .v = input->v};
+                  .z = near + p[2] * inv * (far - near), .inv_w = inv, .u = input->u, .v = input->v};
     memcpy(out.tint, input->tint, sizeof out.tint);
     if (programmable)
         out.varying = input->varying;
@@ -606,6 +644,20 @@ static void clip_triangle(Game *g, const DrawTarget *target, const Surface *surf
     }
 }
 
+static bool depth_pass(unsigned function, float incoming, float stored)
+{
+    switch (function) {
+    case 1: return false;
+    case 2: return incoming < stored;
+    case 3: return incoming == stored;
+    case 4: return incoming <= stored + 0.0000001f;
+    case 5: return incoming > stored;
+    case 6: return incoming != stored;
+    case 7: return incoming >= stored;
+    default: return true;
+    }
+}
+
 static void triangle(Game *g, const DrawTarget *target, const Surface *t, ShaderDraw *shader, Vertex a, Vertex b, Vertex c)
 {
     float bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y;
@@ -631,7 +683,7 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
             float z = a.z * wa + b.z * wb + c.z * wc;
             unsigned pixel = y * target->width + x;
             unsigned depth_index = (y * target->depth_width + x) * target->sample_step;
-            if (z < 0 || z > 1.000001f || (target->depth && z > target->depth[depth_index] + 0.0000001f))
+            if (z < 0 || z > 1.000001f || (target->depth && !depth_pass(g->raster[23], z, target->depth[depth_index])))
                 continue;
             wa *= a.inv_w;
             wb *= b.inv_w;
@@ -676,6 +728,12 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
     }
 }
 
+static bool supported_blend(unsigned source, unsigned dest, unsigned op)
+{
+    return ((source >= 1 && source <= 11) || source == 14 || source == 15) &&
+           ((dest >= 1 && dest <= 11) || dest == 14 || dest == 15) && op >= 1 && op <= 5;
+}
+
 bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
 {
     unsigned type = arg(g, 1), n = arg(g, ib ? 6 : 3);
@@ -692,9 +750,11 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
     if (!g->stride ||
         (!programmable && (!fixed || g->stride != stride)) ||
         (ib && ib->format != 101 && ib->format != 102) || !count || count > 65536 || base < 0 ||
-        (g->raster[7] && g->raster[23] != 4) ||
-        (g->raster[27] && (g->raster[19] < 1 || g->raster[19] > 11 ||
-                           g->raster[20] < 1 || g->raster[20] > 11 || g->raster[171] > 1)))
+        (g->raster[7] && (g->raster[23] < 1 || g->raster[23] > 8)) ||
+        (g->raster[27] && (!supported_blend(g->raster[19], g->raster[20], g->raster[D3D_BLEND_OP]) ||
+                           (g->raster[D3D_SEPARATE_ALPHA_BLEND] &&
+                            !supported_blend(g->raster[D3D_SRC_BLEND_ALPHA], g->raster[D3D_DST_BLEND_ALPHA],
+                                             g->raster[D3D_BLEND_OP_ALPHA])))))
         return false;
     uint64_t start = g->stream_offset + base * g->stride, end = start + (uint64_t)count * g->stride;
     unsigned index_size = !ib ? 0 : ib->format == 102 ? 4 : 2;
@@ -769,6 +829,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         if (!staged)
             valid = gpu_fallback(g, "indexed staging allocation failed");
     }
+    if (valid && !g->gpu)
+        valid = decode_draw_textures(g, texture, &shaders);
 #endif
     for (unsigned i = 0; valid && i < n; ++i) {
         unsigned offset = type == 4 ? i * 3 : i;
@@ -841,7 +903,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         if (!gpu_draw(g, &geometry,
                       programmable ? shaders.textures : fixed_textures,
                       programmable ? shaders.pixel.samplers : texture != NULL)) {
-            valid = gpu_fallback(g, "unsupported shader or GPU upload limit");
+            valid = gpu_fallback(g, "unsupported shader or GPU upload limit") &&
+                    decode_draw_textures(g, texture, &shaders);
             for (unsigned i = 0; valid && i < draw_count; i += 3) {
                 ClipVertex triangle[3] = {0};
                 for (unsigned k = 0; k < 3; ++k) {

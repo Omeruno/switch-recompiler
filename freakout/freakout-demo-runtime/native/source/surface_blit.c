@@ -214,5 +214,6 @@ bool d3dx_load_surface(Game *g)
     }
     free(dest->decoded);
     dest->decoded = NULL;
+    dest->gpu_generation = ++g->texture_generation;
     return result(g, 0, 32);
 }

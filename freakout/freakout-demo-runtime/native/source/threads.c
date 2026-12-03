@@ -167,18 +167,23 @@ static bool critical(Game *g, const char *name, uint32_t address)
 {
     if (!address)
         return false;
-    unsigned i = 0, empty = MAX_LOCKS;
-    for (; i < MAX_LOCKS; ++i) {
-        if (g->locks[i].address == address)
-            break;
-        if (!g->locks[i].address && empty == MAX_LOCKS)
-            empty = i;
-    }
-    if (i == MAX_LOCKS) {
-        if (empty == MAX_LOCKS || (!IS("InitializeCriticalSection") && !IS("EnterCriticalSection")))
-            return false;
-        i = empty;
-        g->locks[i].address = address;
+    unsigned slot = ((address >> 4) ^ (address >> 10)) & (LOCK_CACHE_SIZE - 1);
+    unsigned i = g->lock_cache[slot];
+    if (g->locks[i].address != address) {
+        unsigned empty = MAX_LOCKS;
+        for (i = 0; i < MAX_LOCKS; ++i) {
+            if (g->locks[i].address == address)
+                break;
+            if (!g->locks[i].address && empty == MAX_LOCKS)
+                empty = i;
+        }
+        if (i == MAX_LOCKS) {
+            if (empty == MAX_LOCKS || (!IS("InitializeCriticalSection") && !IS("EnterCriticalSection")))
+                return false;
+            i = empty;
+            g->locks[i].address = address;
+        }
+        g->lock_cache[slot] = i;
     }
     if (IS("EnterCriticalSection"))
         return wait_one(g, LOCK_FLAG | i, UINT32_MAX, 4);

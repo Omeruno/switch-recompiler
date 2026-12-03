@@ -38,11 +38,9 @@ typedef struct {
 } ShaderSource;
 #include "shaders.inc"
 
-int program_source_index(Game *g, uint32_t handle)
+static int source_index(const void *data, size_t bytes)
 {
-    size_t bytes;
-    const void *data = program_data(g, handle, &bytes);
-    for (unsigned i = 0; data && i < sizeof sources / sizeof *sources; ++i)
+    for (unsigned i = 0; i < sizeof sources / sizeof *sources; ++i)
         if (bytes == sources[i].bytes && !memcmp(data, sources[i].tokens, bytes))
             return i;
     return -1;
@@ -54,6 +52,19 @@ static Program *lookup(Game *g, uint32_t handle)
         if (g->programs[i].handle == handle)
             return &g->programs[i];
     return NULL;
+}
+
+int program_source_index(Game *g, uint32_t handle)
+{
+    const Program *program = lookup(g, handle);
+    return program ? program->source_index : -1;
+}
+
+bool program_matches(Game *g, uint32_t handle, size_t bytes, const uint8_t digest[32])
+{
+    const Program *program = lookup(g, handle);
+    return program && program->kind == VERTEX && program->bytes == bytes &&
+           !memcmp(program->digest, digest, sizeof program->digest);
 }
 
 const void *program_data(Game *g, uint32_t handle, size_t *bytes)
@@ -86,7 +97,13 @@ static uint32_t create(Game *g, const void *source, size_t bytes, unsigned kind)
             return 0;
         }
         memcpy(guest_pointer(data), source, bytes);
-        g->programs[i] = (Program){handle, 1, bytes, data, kind};
+        Program *program = &g->programs[i];
+        *program = (Program){.handle = handle, .refs = 1, .bytes = bytes, .data = data, .kind = kind,
+                             .source_index = -1};
+        if (kind == VERTEX || kind == PIXEL)
+            program->source_index = source_index(source, bytes);
+        if (kind == VERTEX)
+            hash_bytes(source, bytes, program->digest);
         return handle;
     }
     return 0;

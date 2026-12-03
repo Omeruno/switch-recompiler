@@ -90,13 +90,8 @@ bool skin_constants(Game *g, void *constants, uint32_t vertex_shader)
     };
     if (g->software_skin_draw != g->draws + 1 || g->deformed_frame != g->presents || g->stride != 72)
         return false;
-    size_t bytes;
-    const void *tokens = program_data(g, vertex_shader, &bytes);
-    if (!tokens || bytes != 1232)
-        return false;
-    uint8_t digest[32];
-    hash_bytes(tokens, bytes, digest);
-    if (memcmp(digest, expected, sizeof digest) || (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer)))
+    if (!program_matches(g, vertex_shader, 1232, expected) ||
+        (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer)))
         return false;
     g->software_skin_draw = 0;
     memcpy(constants, g->software_skin_constants, 64);

@@ -116,8 +116,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.16 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.16.log"
+#define BUILD_NAME "FreakOut Steam 0.1.17 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.17.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -133,6 +133,7 @@ typedef struct {
     PadState pad;
     Framebuffer fb;
     bool framebuffer_open, console_open;
+    unsigned stick_directions;
 } Output;
 
 static bool poll_switch(Game *game, void *data)
@@ -141,6 +142,7 @@ static bool poll_switch(Game *game, void *data)
     if (!appletMainLoop())
         return false;
     padUpdate(&out->pad);
+    FoXboxPad xbox = fo_nx_pad(&out->pad);
 #if FO_STEAM_EDITION
     uint64_t pressed = padGetButtonsDown(&out->pad);
     if (pressed) {
@@ -148,8 +150,17 @@ static bool poll_switch(Game *game, void *data)
                 (unsigned long long)pressed, game->presents, game->cpu.eip);
         fflush(game->log);
     }
+    const int sticks[] = {xbox.lx, xbox.ly, xbox.rx, xbox.ry};
+    unsigned directions = 0;
+    for (unsigned i = 0; i < sizeof sticks / sizeof *sticks; ++i)
+        directions |= (sticks[i] > 8192 ? 1u : sticks[i] < -8192 ? 2u : 0u) << (i * 2);
+    if (directions != out->stick_directions) {
+        out->stick_directions = directions;
+        fprintf(game->log, "Sticks %d,%d %d,%d at Present #%u, guest PC %08x, DirectInput acquired=%d\n",
+                xbox.lx, xbox.ly, xbox.rx, xbox.ry, game->presents, game->cpu.eip, game->controller_acquired);
+        fflush(game->log);
+    }
 #endif
-    FoXboxPad xbox = fo_nx_pad(&out->pad);
     if ((xbox.buttons & (FO_XBOX_BACK | FO_XBOX_START)) == (FO_XBOX_BACK | FO_XBOX_START))
         return false;
     game->controller_state = xbox;

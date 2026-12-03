@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
+#include "freakout_texture.h"
 
 enum {
     COMMAND_BYTES = 1024 * 1024, UPLOAD_BYTES = 16 * 1024 * 1024,
@@ -21,6 +22,7 @@ typedef struct {
     const Surface *surface;
     uint32_t generation;
     unsigned width, height;
+    DkImageFormat format;
     bool target, rendered;
 } GpuTexture;
 
@@ -54,7 +56,7 @@ struct NativeGpu {
 #ifdef FO_STEAM_GPU_TEST
     bool vertex_program_seen[COUNT(gpu_programs)];
 #endif
-    uint64_t geometry_bytes, expanded_bytes;
+    uint64_t geometry_bytes, expanded_bytes, compressed_uploads, rgba_uploads;
 };
 
 static unsigned align_up(unsigned size, unsigned alignment)
@@ -198,8 +200,8 @@ static void debug_message(void *user, const char *context, DkResult result, cons
 {
     Game *game = user;
     if (message) {
-        fprintf(game->log, "deko3d at Present #%u (%s, result %u): %s\n", game->presents,
-                context ? context : "device", (unsigned)result, message);
+        fprintf(game->log, "deko3d at Present #%u, guest PC %08x (%s, result %u): %s\n",
+                game->presents, game->cpu.eip, context ? context : "device", (unsigned)result, message);
         fflush(game->log);
     }
 }
@@ -277,6 +279,9 @@ void gpu_close(Game *game)
     if (gpu->expanded_bytes)
         fprintf(game->log, "GPU geometry: %llu bytes uploaded, %llu with expanded triangles\n",
                 (unsigned long long)gpu->geometry_bytes, (unsigned long long)gpu->expanded_bytes);
+    if (gpu->compressed_uploads || gpu->rgba_uploads)
+        fprintf(game->log, "deko3d texture uploads: %llu compressed bytes, %llu RGBA bytes\n",
+                (unsigned long long)gpu->compressed_uploads, (unsigned long long)gpu->rgba_uploads);
     if (gpu->queue)
         dkQueueWaitIdle(gpu->queue);
     if (gpu->swapchain)
@@ -473,8 +478,28 @@ static bool reserve(struct NativeGpu *gpu, unsigned bytes, unsigned *offset)
     return true;
 }
 
-static int texture(struct NativeGpu *gpu, const Surface *source, bool as_target)
+static DkImageFormat compressed_format(const Surface *surface)
 {
+    FreakOutTextureLayout layout;
+    if ((surface->usage & 1) ||
+        !freakout_dxt_layout(surface->format, surface->width, surface->height, 0, &layout) ||
+        layout.premultiplied_alpha)
+        return DkImageFormat_None;
+    return layout.format;
+}
+
+bool gpu_uses_compressed_texture(const Surface *surface)
+{
+    return compressed_format(surface) != DkImageFormat_None;
+}
+
+static int texture(Game *game, const Surface *source, bool as_target)
+{
+    struct NativeGpu *gpu = game->gpu;
+    DkImageFormat format = compressed_format(source);
+    bool compressed = format != DkImageFormat_None;
+    if (!compressed)
+        format = DkImageFormat_RGBA8_Unorm;
     unsigned i, available = MAX_GPU_TEXTURES;
     for (i = 0; i < MAX_GPU_TEXTURES; ++i) {
         if (gpu->textures[i].surface == source)
@@ -484,7 +509,7 @@ static int texture(struct NativeGpu *gpu, const Surface *source, bool as_target)
     }
     if (i == MAX_GPU_TEXTURES)
         i = available;
-    if (i == MAX_GPU_TEXTURES || !source->decoded)
+    if (i == MAX_GPU_TEXTURES)
         return -1;
     GpuTexture *entry = &gpu->textures[i];
     if (entry->surface == source && (entry->rendered ||
@@ -493,26 +518,32 @@ static int texture(struct NativeGpu *gpu, const Surface *source, bool as_target)
     if (!as_target && !source->gpu_generation)
         return -1;
     bool target = (source->usage & 1) != 0;
-    if (entry->memory && (entry->target != target || entry->width != source->width || entry->height != source->height)) {
+    unsigned bytes = compressed ? surface_bytes(source) : source->width * source->height * 4;
+    const void *pixels = compressed ? game_bytes(game, source->data, bytes) : (const void *)source->decoded;
+    if (!pixels)
+        return -1;
+    if (entry->memory && (entry->target != target || entry->format != format ||
+                          entry->width != source->width || entry->height != source->height)) {
         if (!submit(gpu))
             return -1;
         dkMemBlockDestroy(entry->memory);
         entry->memory = NULL;
         entry->generation = 0;
     }
-    unsigned bytes = source->width * source->height * 4, offset = 0;
+    unsigned offset = 0;
     uint32_t generation = source->gpu_generation;
     if (generation && !reserve(gpu, bytes, &offset))
         return -1;
     bool fresh = !entry->memory;
     if (fresh) {
-        entry->memory = image(gpu, &entry->image, source->width, source->height, DkImageFormat_RGBA8_Unorm,
+        entry->memory = image(gpu, &entry->image, source->width, source->height, format,
                               target ? DkImageFlags_UsageRender : 0);
         if (!entry->memory)
             return -1;
         entry->width = source->width;
         entry->height = source->height;
         entry->target = target;
+        entry->format = format;
     }
     entry->surface = source;
     entry->generation = generation;
@@ -520,7 +551,11 @@ static int texture(struct NativeGpu *gpu, const Surface *source, bool as_target)
     dkImageViewDefaults(&view, &entry->image);
     if (generation) {
         uint8_t *upload = dkMemBlockGetCpuAddr(gpu->upload);
-        memcpy(upload + offset, source->decoded, bytes);
+        memcpy(upload + offset, pixels, bytes);
+        if (compressed)
+            gpu->compressed_uploads += bytes;
+        else
+            gpu->rgba_uploads += bytes;
         const DkCopyBuf buffer = {.addr = dkMemBlockGetGpuAddr(gpu->upload) + offset};
         const DkImageRect rect = {0, 0, 0, source->width, source->height, 1};
         if (!fresh)
@@ -578,7 +613,7 @@ bool gpu_set_target(Game *game, Surface *color, Surface *depth)
     GpuTexture *color_entry = NULL;
     GpuDepth *depth_entry = NULL;
     if (!primary) {
-        int index = texture(gpu, color, true);
+        int index = texture(game, color, true);
         if (index < 0)
             return false;
         color_entry = &gpu->textures[index];
@@ -668,6 +703,17 @@ static bool stage_indices(uint16_t *destination, const GpuGeometry *geometry, bo
     return true;
 }
 
+static DkBlendFactor blend_factor(unsigned factor, bool alpha)
+{
+    if (factor == 14)
+        return alpha ? DkBlendFactor_ConstAlpha : DkBlendFactor_ConstColor;
+    if (factor == 15)
+        return alpha ? DkBlendFactor_InvConstAlpha : DkBlendFactor_InvConstColor;
+    if (alpha && factor == 11)
+        return DkBlendFactor_One;
+    return factor;
+}
+
 bool gpu_draw(Game *game, const GpuGeometry *geometry,
               const Surface *const textures[16], unsigned sampler_mask)
 {
@@ -694,7 +740,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         unsigned u = game->samplers[slot][1], v = game->samplers[slot][2];
         if (u > 3 || v > 3 || !textures[slot])
             return false;
-        int index = texture(gpu, textures[slot], false);
+        int index = texture(game, textures[slot], false);
         if (index < 0 || &gpu->textures[index].image == gpu->target_color)
             return false;
         unsigned sampler = (u > 1 ? u - 1 : 0) + 3 * (v > 1 ? v - 1 : 0);
@@ -739,7 +785,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     if (native_vertex)
         dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address + vertex_offset, uniform_bytes);
     if (sampler_mask)
-        dkCmdBufBindTextures(commands, DkStage_Fragment, 0, handles, 16);
+        dkCmdBufBindTextures(commands, DkStage_Fragment, 0, handles, 32u - __builtin_clz(sampler_mask));
     DkVtxAttribState attributes[16];
     unsigned attribute_count = native_vertex ? COUNT(attributes) : SHADER_VARYINGS + 1;
     static const DkVtxAttribSize attribute_sizes[] = {
@@ -767,9 +813,12 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     bool main_target = gpu->target_color == &gpu->color;
     float sx = main_target ? (float)gpu->scene_width / game->back.width : 1.f;
     float sy = main_target ? (float)gpu->scene_height / game->back.height : 1.f;
+    float near, far;
+    memcpy(&near, &game->viewport[4], sizeof near);
+    memcpy(&far, &game->viewport[5], sizeof far);
     const DkViewport viewport = {gpu->target_area.x + game->viewport[0] * sx,
                                  gpu->target_area.y + game->viewport[1] * sy,
-                                 game->viewport[2] * sx, game->viewport[3] * sy, 0.f, 1.f};
+                                 game->viewport[2] * sx, game->viewport[3] * sy, near, far};
     dkCmdBufSetViewports(commands, 0, &viewport, 1);
     DkRasterizerState rasterizer;
     dkRasterizerStateDefaults(&rasterizer);
@@ -780,7 +829,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     dkDepthStencilStateDefaults(&depth);
     depth.depthTestEnable = game->raster[7] != 0;
     depth.depthWriteEnable = depth.depthTestEnable && game->raster[14];
-    depth.depthCompareOp = DkCompareOp_Lequal;
+    depth.depthCompareOp = depth.depthTestEnable ? game->raster[23] : DkCompareOp_Always;
     dkCmdBufBindDepthStencilState(commands, &depth);
     DkColorState color;
     dkColorStateDefaults(&color);
@@ -793,8 +842,19 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     if (game->raster[27]) {
         DkBlendState blend;
         dkBlendStateDefaults(&blend);
-        dkBlendStateSetFactors(&blend, game->raster[19], game->raster[20],
-                               game->raster[19], game->raster[20]);
+        bool separate = game->raster[D3D_SEPARATE_ALPHA_BLEND];
+        unsigned src = game->raster[19], dst = game->raster[20];
+        unsigned src_alpha = separate ? game->raster[D3D_SRC_BLEND_ALPHA] : src;
+        unsigned dst_alpha = separate ? game->raster[D3D_DST_BLEND_ALPHA] : dst;
+        unsigned operation = game->raster[D3D_BLEND_OP];
+        dkBlendStateSetOps(&blend, operation, separate ? game->raster[D3D_BLEND_OP_ALPHA] : operation);
+        dkBlendStateSetFactors(&blend, blend_factor(src, false), blend_factor(dst, false),
+                               blend_factor(src_alpha, true), blend_factor(dst_alpha, true));
+        if (src >= 14 || dst >= 14 || src_alpha >= 14 || dst_alpha >= 14) {
+            uint32_t color = game->raster[D3D_BLEND_FACTOR];
+            dkCmdBufSetBlendConst(commands, (color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f,
+                                 (color & 255) / 255.f, (color >> 24) / 255.f);
+        }
         dkCmdBufBindBlendState(commands, 0, &blend);
     }
     DkColorWriteState mask;

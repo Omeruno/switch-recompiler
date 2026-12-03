@@ -84,6 +84,7 @@ bool d3dx_image_dispatch(Game *g, const char *name)
             return result(g, OUT_OF_MEMORY, pop);
         }
         memcpy(guest_pointer(level->data), data, bytes);
+        level->gpu_generation = ++g->texture_generation;
         data += bytes;
     }
     g->uploads += info.levels;

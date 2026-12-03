@@ -33,6 +33,7 @@ bool gpu_present(Game *game);
 unsigned gpu_output_width(const Game *game);
 unsigned gpu_output_height(const Game *game);
 bool gpu_fallback(Game *game, const char *reason);
+bool gpu_uses_compressed_texture(const Surface *surface);
 bool gpu_draw(Game *game, const GpuGeometry *geometry,
               const Surface *const textures[16], unsigned sampler_mask);
 #endif
