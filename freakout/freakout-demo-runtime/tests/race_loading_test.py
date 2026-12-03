@@ -40,18 +40,22 @@ class RaceLoadingTest(unittest.TestCase):
     def test_loads_bounded_level_script_and_normalizes_text_mode(self):
         script = b'return 17\r\n'
         path = r'Data/Locations/Mountain_2\Logic\LevelScript.lua'
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive = root / 'Data2.bnd'
-            header = struct.pack('<3I', 0x1B356852, 0, 1)
-            entry = struct.pack('<I', len(script)) + script
-            archive.write_bytes(header + entry + struct.pack('<2I', 0x7A6686C4, len(header)))
-            self.assertEqual(open_level_script(root, path, 'r').read(), b'return 17\n')
-            self.assertEqual(open_level_script(root, path, 'rb').read(), script)
-            self.assertIsNone(open_level_script(root, '../' + path, 'r'))
-            archive.write_bytes(header + entry + struct.pack('<2I', 0x7A6686C4, 999))
-            with self.assertRaisesRegex(ValueError, 'record'):
-                open_level_script(root, path, 'r')
+        editions = ((0x1B356852, '000625', 0x7A6686C4), (0x25E706B6, '000651', 0x05935AEA))
+        for signature, alias, key in editions:
+            with self.subTest(alias=alias), TemporaryDirectory() as directory:
+                root = Path(directory)
+                archive = root / 'Data2.bnd'
+                (root / 'filemap.txt').write_bytes(f'3729355518\r\nData2\\{alias}.lua\r\n'.encode('ascii'))
+                header = struct.pack('<3I', signature, 0x0001D0BE, 1)
+                entry = struct.pack('<I', len(script)) + script
+                archive.write_bytes(header + entry + struct.pack('<2I', key, len(header)))
+                self.assertEqual(open_level_script(root, path, 'r').read(), b'return 17\n')
+                self.assertEqual(open_level_script(root, path.upper(), 'rb').read(), script)
+                self.assertIsNone(open_level_script(root, path.replace('Mountain_2', 'Unknown'), 'r'))
+                self.assertIsNone(open_level_script(root, '../' + path, 'r'))
+                archive.write_bytes(header + entry + struct.pack('<2I', key, 999))
+                with self.assertRaisesRegex(ValueError, 'record'):
+                    open_level_script(root, path, 'r')
 
     def test_surface_copy_applies_argb_key_and_compresses_small_mip(self):
         dxt5 = int.from_bytes(b'DXT5', 'little')

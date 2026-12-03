@@ -45,7 +45,7 @@ typedef struct {
 
 typedef struct {
     CPU cpu;
-    uint32_t seh, crt, last_error, stack_base;
+    uint32_t seh, crt, last_error, stack_base, error_message;
     uint32_t wait[MAX_WAIT];
     unsigned wait_count;
     bool wait_all;

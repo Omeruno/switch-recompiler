@@ -17,6 +17,14 @@ static const char *str(uint32_t address)
 
 static const char save_backup_suffix[] = ".freakout-previous";
 
+static bool fopen_failure(Game *game, int error)
+{
+    uint32_t data = thread_crt(game);
+    if (data)
+        wr32(data + 8, error);
+    return result(game, 0, 0);
+}
+
 static int replace_save(const char *pending, const char *path)
 {
     if (!rename(pending, path))
@@ -73,21 +81,28 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
             unlink(temp);
         }
     } else {
+        errno = ENOENT;
         file = open_asset(g, filename);
+        int error = errno;
         bool recovered = false;
         if (!file && errno == ENOENT && eligible) {
             char backup[64];
             snprintf(backup, sizeof backup, "%s%s", eligible, save_backup_suffix);
             file = open_asset(g, backup);
             recovered = file != NULL;
+            error = errno;
         }
         if (FO_STEAM_EDITION && profile) {
             fprintf(g->log, "Profile read at Present #%u: %s\n",
                     g->presents, recovered ? "recovered previous save" : file ? "opened" : "not found");
             fflush(g->log);
         }
-        if (!file)
+        if (!file && error == ENOENT) {
             file = open_level_script(g, filename, !strcmp(method, "r"), &memory);
+            error = errno;
+        }
+        if (!file)
+            return fopen_failure(g, error);
     }
     if (!file)
         return result(g, 0, 0);
@@ -497,6 +512,16 @@ bool crt_dispatch(Game *g, const Import *call)
     if (IS("_errno") || IS("__doserrno")) {
         uint32_t data = thread_crt(g);
         return data && result(g, data + (IS("_errno") ? 8 : 12), 0);
+    }
+    if (IS("strerror")) {
+        GuestThread *thread = &g->threads[g->current_thread];
+        enum { ERROR_MESSAGE_BYTES = 128 };
+        if (!thread->error_message)
+            thread->error_message = allocate(g, ERROR_MESSAGE_BYTES);
+        if (!thread->error_message)
+            return result(g, 0, 0);
+        snprintf((char *)guest_pointer(thread->error_message), ERROR_MESSAGE_BYTES, "%s", strerror((int32_t)a));
+        return result(g, thread->error_message, 0);
     }
     if (IS("__uncaught_exception")) {
         uint32_t data = thread_crt(g);

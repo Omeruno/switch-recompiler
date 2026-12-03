@@ -7,17 +7,19 @@ Steam-профиль `Data/User/profile.pro`. Из каталога `freakout-de
 
 ```sh
 python native/generate.py /path/to/steam/FreakOut.exe /path/to/pcrecomp /path/to/steam --edition steam \
-  --steam-menu-script tests/steam-profile-popup-confirm-x86.txt
+  --steam-static-coverage --steam-menu-script tests/steam-profile-popup-confirm-x86.txt
 python native/generate_gpu.py /path/to/steam native/generated-steam/gpu_shaders.inc
 make -C native EDITION=steam
 ```
 
 `FreakOutSteamDiagnostic.nro` использует проверенные модули Steam и читает ресурсы из
 `switch/FreakOutNative/FreakOut Extreme Freeride/` или `switch/FreakOutSteam/`.
-Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.12.log`. При обычном
+Журнал этой сборки находится в `switch/FreakOutSteam/diagnostic-0.1.13.log`. При обычном
 запуске CPU рассчитывает вершины, а deko3d выполняет растеризацию и вывод.
 Удержание ZL включает вершинные программы deko3d для диагностического сравнения.
-Удержание L выбирает CPU-рендерер. Генератор записывает чистый запуск
+Удержание L выбирает CPU-рендерер. При загрузке трассы рантайм ищет Lua-скрипты
+через `filemap.txt` и индекс `Data2.bnd` Steam или демо. Успешное чтение отмечается
+строкой `Loaded Lua from Data2.bnd`. Генератор записывает чистый запуск
 до кадра 540. Если в каталоге игры есть `Data/User/profile.pro`, он объединяет
 эту трассу с прогоном сохранённого профиля до кадра 665, включая направления и возврат в меню.
 Обработчик меню включает оба диспетчера клавиш сборки Steam. Для персонажа используются
@@ -42,8 +44,8 @@ make -C native EDITION=steam
 Сценарий `tests/steam-menu-pad.txt` подаёт все обычные кнопки, курки и стики в главном меню. В Linux-рантайме
 `p:<маска>` задаёт кнопку по маске в hex, `s:0`–`s:3` задают оси LX, LY, RX, RY
 в диапазоне от −32768 до 32767, `t:0` и `t:1` задают курки в диапазоне от 0 до 255.
-Совместимые вершинные и пиксельные программы выполняются на GPU. Рендерер отправляет
-исходные потоки вершин и индексов, сохраняя CPU-путь для других программ.
+Пиксельные программы выполняются на GPU. В режиме ZL рендерер передаёт исходные потоки
+вершин и индексов для совместимых вершинных программ и сохраняет CPU-путь для остальных.
 
 ### Расширенная статическая рекомпиляция Steam
 
