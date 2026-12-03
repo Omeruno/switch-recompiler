@@ -290,6 +290,8 @@ bool thread_dispatch(Game *g, const Import *call)
         return !g->events[i].signaled || g->thread_count == 1 || switch_thread(g);
     }
     if (IS("CloseHandle")) {
+        if (file_close_handle(g, a))
+            return result(g, 1, 4);
         if (i < MAX_EVENTS && g->events[i].open) {
             g->events[i].open = false;
             return result(g, 1, 4);

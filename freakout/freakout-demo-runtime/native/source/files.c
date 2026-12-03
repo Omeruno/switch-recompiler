@@ -1,9 +1,80 @@
 #include "game.h"
 #include <dirent.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+
+enum { ASSET_HANDLE = 0x1000 };
+
+bool file_close_handle(Game *g, uint32_t handle)
+{
+    unsigned slot = handle - ASSET_HANDLE;
+    if (slot >= MAX_FILES || !g->asset_handles[slot])
+        return false;
+    fclose(g->asset_handles[slot]);
+    g->asset_handles[slot] = NULL;
+    return true;
+}
+
+static bool win_file_error(Game *g, unsigned error, uint32_t value, unsigned pop)
+{
+    g->threads[g->current_thread].last_error = error;
+    return result(g, value, pop);
+}
+
+static bool asset_open_handle(Game *g, uint32_t path)
+{
+    uint32_t flags = arg(g, 5);
+    if (arg(g, 1) != 0x80000000u || arg(g, 2) != 1 || arg(g, 3) || arg(g, 4) != 3 ||
+        (flags & ~0x08000080u) || arg(g, 6))
+        return win_file_error(g, 50, UINT32_MAX, 28);
+    const char *name = path ? (const char *)game_bytes(g, path, 1024) : NULL;
+    if (!name || !memchr(name, 0, 1024))
+        return win_file_error(g, 87, UINT32_MAX, 28);
+    unsigned slot = 0;
+    while (slot < MAX_FILES && g->asset_handles[slot])
+        ++slot;
+    if (slot == MAX_FILES)
+        return win_file_error(g, 4, UINT32_MAX, 28);
+    FILE *file = open_asset(g, name);
+    if (!file)
+        return win_file_error(g, errno == ENOENT ? 2 : errno == EACCES ? 5 : 87, UINT32_MAX, 28);
+    struct stat status;
+    if (fstat(fileno(file), &status) || !S_ISREG(status.st_mode)) {
+        fclose(file);
+        return win_file_error(g, 5, UINT32_MAX, 28);
+    }
+    g->asset_handles[slot] = file;
+    return result(g, ASSET_HANDLE + slot, 28);
+}
+
+static bool asset_read_handle(Game *g, FILE *file)
+{
+    uint32_t size = arg(g, 2), count = arg(g, 3);
+    if (!count || !game_bytes(g, count, 4))
+        return win_file_error(g, 87, 0, 20);
+    wr32(count, 0);
+    if (!file)
+        return win_file_error(g, 6, 0, 20);
+    if (arg(g, 4))
+        return win_file_error(g, 50, 0, 20);
+    if (!size)
+        return result(g, 1, 20);
+    uint32_t buffer = arg(g, 1);
+    void *data = buffer ? game_bytes(g, buffer, size) : NULL;
+    if (!data)
+        return win_file_error(g, 87, 0, 20);
+    size_t read = fread(data, 1, size, file);
+    g->file_bytes += read;
+    if (ferror(file)) {
+        clearerr(file);
+        return win_file_error(g, 30, 0, 20);
+    }
+    wr32(count, read);
+    return result(g, 1, 20);
+}
 
 typedef struct Search {
     char path[1024];
@@ -21,10 +92,12 @@ static void close_search(Search *it)
     free(it);
 }
 
-void file_close_searches(Game *g)
+void file_close_all(Game *g)
 {
     for (unsigned i = 0; i < MAX_SEARCHES; ++i)
         close_search(g->searches[i]);
+    for (unsigned i = 0; i < MAX_FILES; ++i)
+        file_close_handle(g, ASSET_HANDLE + i);
 }
 
 static int compare(const void *left, const void *right)
@@ -118,6 +191,29 @@ bool file_dispatch(Game *g, const Import *call)
 {
     const char *name = call->name;
     bool crt = !strcasecmp(call->dll, "msvcr71.dll");
+    if (!strcasecmp(call->dll, "kernel32.dll")) {
+        uint32_t first = arg(g, 0);
+        unsigned slot = first - ASSET_HANDLE;
+        FILE *file = slot < MAX_FILES ? g->asset_handles[slot] : NULL;
+        if (!strcmp(name, "CreateFileA"))
+            return asset_open_handle(g, first);
+        if (!strcmp(name, "ReadFile"))
+            return asset_read_handle(g, file);
+        if (!strcmp(name, "GetFileSize")) {
+            uint32_t high = arg(g, 1);
+            struct stat status;
+            if (high && !game_bytes(g, high, 4))
+                return win_file_error(g, 87, UINT32_MAX, 8);
+            if (!file || fstat(fileno(file), &status) || status.st_size < 0)
+                return win_file_error(g, file ? 30 : 6, UINT32_MAX, 8);
+            uint64_t size = status.st_size;
+            if (high)
+                wr32(high, size >> 32);
+            if ((uint32_t)size == UINT32_MAX)
+                g->threads[g->current_thread].last_error = 0;
+            return result(g, (uint32_t)size, 8);
+        }
+    }
     if (!strcmp(name, "GetFileAttributesA")) {
         char path[1024];
         struct stat state;

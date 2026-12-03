@@ -10,6 +10,8 @@ enum { BLOCK_FRAMES = 64, BUFFER_FRAMES = 768, READ_BYTES = 8192 };
 
 struct AudioFile {
     FILE *source;
+    uint8_t *memory;
+    uint32_t size;
     atomic_uint refs;
 };
 
@@ -27,6 +29,7 @@ struct AudioMixer {
     AudioControl pending[AUDIO_VOICES];
     MixVoice voices[AUDIO_VOICES];
     atomic_uint finished[AUDIO_VOICES], position[AUDIO_VOICES];
+    atomic_bool mono;
     bool changed;
     uint64_t frames, bytes_read;
     unsigned plays, read_errors;
@@ -46,10 +49,20 @@ struct AudioMixer {
 
 AudioFile *audio_file_create(FILE *source)
 {
-    AudioFile *file = malloc(sizeof *file);
+    AudioFile *file = calloc(1, sizeof *file);
     if (file) {
         file->source = source;
         atomic_init(&file->refs, 1);
+    }
+    return file;
+}
+
+AudioFile *audio_file_create_memory(uint8_t *bytes, uint32_t size)
+{
+    AudioFile *file = audio_file_create(NULL);
+    if (file) {
+        file->memory = bytes;
+        file->size = size;
     }
     return file;
 }
@@ -63,7 +76,9 @@ static void retain(AudioFile *file)
 void audio_file_release(AudioFile *file)
 {
     if (file && atomic_fetch_sub_explicit(&file->refs, 1, memory_order_acq_rel) == 1) {
-        fclose(file->source);
+        if (file->source)
+            fclose(file->source);
+        free(file->memory);
         free(file);
     }
 }
@@ -115,7 +130,8 @@ static const int16_t *frame(AudioMixer *mixer, MixVoice *voice, uint32_t index)
     const AudioClip *clip = &voice->control.clip;
     uint32_t block = index / BLOCK_FRAMES, slot = block % 2;
     if (voice->decoded[slot] != block) {
-        unsigned stride = (clip->ima ? 36 : BLOCK_FRAMES * 2) * clip->channels;
+        unsigned sample_bytes = clip->pcm8 ? 1 : 2;
+        unsigned stride = (clip->ima ? 36 : BLOCK_FRAMES * sample_bytes) * clip->channels;
         uint32_t at = block * stride;
         if (at >= clip->size || (clip->ima && clip->size - at < stride))
             return NULL;
@@ -126,21 +142,30 @@ static const int16_t *frame(AudioMixer *mixer, MixVoice *voice, uint32_t index)
             unsigned bytes = clip->size - at;
             if (bytes > READ_BYTES)
                 bytes = READ_BYTES;
-            FILE *source = clip->file->source;
-            if (fseek(source, clip->offset + at, SEEK_SET) || fread(voice->bytes, 1, bytes, source) != bytes)
-                return NULL;
+            AudioFile *file = clip->file;
+            uint32_t offset = clip->offset + at;
+            if (file->memory) {
+                if (offset > file->size || bytes > file->size - offset)
+                    return NULL;
+                memcpy(voice->bytes, file->memory + offset, bytes);
+            } else {
+                FILE *source = file->source;
+                if (fseek(source, offset, SEEK_SET) || fread(voice->bytes, 1, bytes, source) != bytes)
+                    return NULL;
+                mixer->bytes_read += bytes;
+            }
             voice->first_byte = at;
             voice->buffered_bytes = bytes;
-            mixer->bytes_read += bytes;
         }
         const uint8_t *bytes = voice->bytes + at - voice->first_byte;
         if (clip->ima) {
             decode_ima(bytes, clip->channels, voice->pcm[slot]);
         } else {
-            unsigned frames = needed / (2 * clip->channels);
-            for (unsigned i = 0; i < frames; ++i)
-                for (unsigned ch = 0; ch < clip->channels; ++ch)
-                    voice->pcm[slot][i][ch] = signed_le(bytes + (i * clip->channels + ch) * 2);
+            unsigned frames = needed / (sample_bytes * clip->channels);
+            for (unsigned i = 0; i < frames; ++i) {
+                for (unsigned ch = 0; ch < clip->channels; ++ch, bytes += sample_bytes)
+                    voice->pcm[slot][i][ch] = clip->pcm8 ? ((int)bytes[0] - 128) * 256 : signed_le(bytes);
+            }
         }
         voice->decoded[slot] = block;
     }
@@ -219,6 +244,12 @@ uint32_t audio_mixer_position(const AudioMixer *mixer, unsigned channel)
     return mixer ? atomic_load_explicit(&mixer->position[channel], memory_order_relaxed) : 0;
 }
 
+void audio_mixer_set_mono(AudioMixer *mixer, bool mono)
+{
+    if (mixer)
+        atomic_store_explicit(&mixer->mono, mono, memory_order_relaxed);
+}
+
 static void mix(AudioMixer *mixer, int16_t *pcm, unsigned frames)
 {
     float stereo[BUFFER_FRAMES][2] = {{0}};
@@ -268,8 +299,11 @@ static void mix(AudioMixer *mixer, int16_t *pcm, unsigned frames)
         atomic_store_explicit(&mixer->position[channel], voice->phase >> 32, memory_order_relaxed);
     }
     float limited = mixer->limiter;
+    bool mono = atomic_load_explicit(&mixer->mono, memory_order_relaxed);
     for (unsigned i = 0; i < frames; ++i) {
         float left = stereo[i][0], right = stereo[i][1];
+        if (mono)
+            left = right = (left + right) * 0.5f;
         float peak_left = left < 0.f ? -left : left, peak_right = right < 0.f ? -right : right;
         float peak = peak_left > peak_right ? peak_left : peak_right;
         float target = peak > 30000.f ? 30000.f / peak : 1.f;
@@ -277,7 +311,7 @@ static void mix(AudioMixer *mixer, int16_t *pcm, unsigned frames)
         if (limited > target)
             limited = target;
         for (unsigned ch = 0; ch < 2; ++ch) {
-            pcm[i * 2 + ch] = (int16_t)(stereo[i][ch] * limited);
+            pcm[i * 2 + ch] = (int16_t)((ch ? right : left) * limited);
         }
     }
     mixer->limiter = limited;
@@ -362,6 +396,7 @@ bool audio_mixer_open(AudioMixer **output, FILE *log)
         return false;
     mixer->log = log;
     mixer->limiter = 1.f;
+    atomic_init(&mixer->mono, false);
     for (unsigned i = 0; i < AUDIO_VOICES; ++i) {
         atomic_init(&mixer->finished[i], 0);
         atomic_init(&mixer->position[i], 0);

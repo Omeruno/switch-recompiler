@@ -1,4 +1,5 @@
 #include "game.h"
+#include "audio_mixer.h"
 #include <string.h>
 #include <strings.h>
 
@@ -6,6 +7,20 @@
 
 static bool sound(Game *g, const char *name)
 {
+    if (IS("_FSOUND_GetError@0"))
+        return result(g, g->sound_error, 0);
+    if (IS("_FSOUND_SetSpeakerMode@4")) {
+        unsigned mode = arg(g, 0);
+        if (mode > 7)
+            g->sound_error = FMOD_INVALID_PARAM;
+        else if (!g->audio_open)
+            g->sound_error = FMOD_UNINITIALIZED;
+        else {
+            audio_mixer_set_mono(g->audio_mixer, mode == 2);
+            g->sound_error = 0;
+        }
+        return result(g, 0, 4);
+    }
     if (IS("_FSOUND_GetVersion@0")) {
         fpush(&g->cpu, (float)3.74);
         return result(g, 0, 0);
@@ -23,10 +38,15 @@ static bool sound(Game *g, const char *name)
         return result(g, 1, 4);
     }
     if (IS("_FSOUND_Init@12")) {
-        if (g->audio_open || !arg(g, 0) || !arg(g, 1))
+        if (g->audio_open || !arg(g, 0) || !arg(g, 1)) {
+            g->sound_error = g->audio_open ? FMOD_BUSY : FMOD_INVALID_PARAM;
             return result(g, 0, 12);
-        if (!audio_output_open(g))
+        }
+        if (!audio_output_open(g)) {
+            g->sound_error = FMOD_INIT;
             return result(g, 0, 12);
+        }
+        g->sound_error = 0;
         g->audio_open = true;
         g->audio_rate = arg(g, 0);
         g->audio_channels = arg(g, 1);

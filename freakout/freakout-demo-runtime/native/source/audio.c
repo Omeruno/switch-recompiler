@@ -15,7 +15,8 @@ typedef struct AudioBank {
     AudioFile *file;
     uint32_t handle, count, mode, selected, bytes;
     uint32_t callback, callback_data, stream_frame;
-    bool stream;
+    int32_t sample_index;
+    bool stream, standalone;
     Sample samples[];
 } AudioBank;
 
@@ -27,6 +28,20 @@ static uint32_t u32(const uint8_t *p)
 static unsigned u16(const uint8_t *p)
 {
     return p[0] | (unsigned)p[1] << 8;
+}
+
+static void publish_bank(Game *g, AudioBank *bank, uint32_t handles)
+{
+    bank->handle = handles;
+    for (unsigned i = 0; i < bank->count; ++i) {
+        bank->samples[i].handle = handles + (i + 1) * 16;
+        bank->samples[i].clip.file = bank->file;
+    }
+    bank->next = g->banks;
+    g->banks = bank;
+    g->audio_payload_bytes += bank->bytes;
+    if (g->audio_payload_bytes > g->audio_peak_bytes)
+        g->audio_peak_bytes = g->audio_payload_bytes;
 }
 
 static void dispose(Game *g, AudioBank *bank)
@@ -56,8 +71,11 @@ static uint32_t bank_open(Game *g, uint32_t path, uint32_t mode, bool stream)
 {
     const char *name = (const char *)guest_pointer(path);
     FILE *source = open_asset(g, name);
-    if (!source)
+    if (!source) {
+        g->sound_error = FMOD_FILE_NOTFOUND;
         return 0;
+    }
+    g->sound_error = FMOD_FILE_BAD;
     uint8_t header[24];
     AudioBank *bank = NULL;
     if (fread(header, 1, sizeof header, source) != sizeof header || memcmp(header, "FSB3", 4))
@@ -145,20 +163,12 @@ static uint32_t bank_open(Game *g, uint32_t path, uint32_t mode, bool stream)
         release(g, handles);
         goto fail;
     }
-    bank->handle = handles;
     bank->count = count;
     bank->mode = mode;
     bank->bytes = bytes;
     bank->stream = stream;
-    for (unsigned i = 0; i < count; ++i) {
-        bank->samples[i].handle = handles + (i + 1) * 16;
-        bank->samples[i].clip.file = bank->file;
-    }
-    bank->next = g->banks;
-    g->banks = bank;
-    g->audio_payload_bytes += bytes;
-    if (g->audio_payload_bytes > g->audio_peak_bytes)
-        g->audio_peak_bytes = g->audio_payload_bytes;
+    publish_bank(g, bank, handles);
+    g->sound_error = 0;
     fprintf(g->log, "Opened sound bank %s (%u samples)\n", name, count);
     return handles;
 fail:
@@ -195,6 +205,146 @@ static void forget(Game *g, AudioBank *bank)
     *link = bank->next;
     g->audio_payload_bytes -= bank->bytes;
     dispose(g, bank);
+}
+
+static bool wave_pcm(const uint8_t *wave, uint32_t size, Sample *sample)
+{
+    if (size < 12 || memcmp(wave, "RIFF", 4) || memcmp(wave + 8, "WAVE", 4))
+        return false;
+    uint32_t riff_bytes = u32(wave + 4);
+    if (riff_bytes < 4 || riff_bytes > size - 8)
+        return false;
+    const uint8_t *format = NULL;
+    uint32_t offset = 0, bytes = 0, end = riff_bytes + 8;
+    for (uint32_t at = 12; end - at >= 8;) {
+        const uint8_t *chunk = wave + at;
+        uint32_t length = u32(chunk + 4);
+        at += 8;
+        if (length > end - at || (length & 1) > end - at - length)
+            return false;
+        if (!format && length >= 16 && !memcmp(chunk, "fmt ", 4))
+            format = wave + at;
+        else if (!offset && !memcmp(chunk, "data", 4)) {
+            offset = at;
+            bytes = length;
+        }
+        at += length + (length & 1);
+    }
+    if (!format || !bytes || u16(format) != 1)
+        return false;
+    uint32_t rate = u32(format + 4);
+    unsigned channels = u16(format + 2), bits = u16(format + 14);
+    unsigned stride = channels * (bits / 8);
+    if (!rate || rate > 384000 || channels < 1 || channels > 2 || (bits != 8 && bits != 16) ||
+        stride != u16(format + 12) || bytes % stride)
+        return false;
+    uint32_t frames = bytes / stride;
+    *sample = (Sample){
+        .clip = {.offset = offset, .size = bytes, .frames = frames,
+                 .loop_end = frames, .channels = channels, .pcm8 = bits == 8},
+        .rate = rate, .volume = 255, .pan = 128, .priority = 128, .distance = {1.f, 10000.f},
+    };
+    return true;
+}
+
+static AudioBank *sample_at(Game *g, int index)
+{
+    for (AudioBank *bank = g->banks; bank; bank = bank->next)
+        if (bank->standalone && bank->sample_index == index)
+            return bank;
+    return NULL;
+}
+
+static uint32_t sample_load(Game *g, int index, uint32_t source, uint32_t mode, uint32_t offset, uint32_t length)
+{
+    enum { SAMPLES = 4096, MAX_WAVE_BYTES = 16 * 1024 * 1024, LOAD_MEMORY = 0x8000 };
+    g->sound_error = FMOD_INVALID_PARAM;
+    if (!g->audio_open) {
+        g->sound_error = FMOD_UNINITIALIZED;
+        return 0;
+    }
+    if (!source || index < -2 || index >= SAMPLES || length > MAX_WAVE_BYTES ||
+        (mode & ~(LOAD_MEMORY | 0x3003u)))
+        return 0;
+    if (index == -1) {
+        for (index = 0; index < SAMPLES && sample_at(g, index); ++index) {}
+        if (index == SAMPLES) {
+            g->sound_error = FMOD_MEMORY;
+            return 0;
+        }
+    }
+    FILE *file = NULL;
+    const uint8_t *memory = NULL;
+    if (mode & LOAD_MEMORY) {
+        if (offset > UINT32_MAX - source || !length)
+            return 0;
+        memory = game_bytes(g, source + offset, length);
+        if (!memory)
+            return 0;
+    } else {
+        const char *path = (const char *)game_bytes(g, source, 1024);
+        if (!path || !memchr(path, 0, 1024))
+            return 0;
+        file = open_asset(g, path);
+        if (!file) {
+            g->sound_error = FMOD_FILE_NOTFOUND;
+            return 0;
+        }
+        long end = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+        if (end < 0 || offset > (uint64_t)end || fseek(file, offset, SEEK_SET) ||
+            (length ? length > (uint64_t)end - offset : (uint64_t)end - offset > MAX_WAVE_BYTES)) {
+            fclose(file);
+            g->sound_error = FMOD_FILE_BAD;
+            return 0;
+        }
+        if (!length)
+            length = end - offset;
+    }
+    uint8_t *wave = malloc(length ? length : 1);
+    if (!wave) {
+        if (file)
+            fclose(file);
+        g->sound_error = FMOD_MEMORY;
+        return 0;
+    }
+    bool read = true;
+    if (file) {
+        read = fread(wave, 1, length, file) == length;
+        fclose(file);
+    } else {
+        memcpy(wave, memory, length);
+    }
+    Sample sample;
+    g->sound_error = read ? FMOD_FILE_FORMAT : FMOD_FILE_BAD;
+    if (!read || !wave_pcm(wave, length, &sample)) {
+        free(wave);
+        return 0;
+    }
+    AudioBank *bank = calloc(1, sizeof *bank + sizeof sample);
+    uint32_t handles = bank ? allocate(g, 32) : 0;
+    AudioFile *audio = handles ? audio_file_create_memory(wave, length) : NULL;
+    if (!audio) {
+        release(g, handles);
+        free(bank);
+        free(wave);
+        g->sound_error = FMOD_MEMORY;
+        return 0;
+    }
+    if (index >= 0) {
+        AudioBank *previous = sample_at(g, index);
+        if (previous)
+            forget(g, previous);
+    }
+    bank->file = audio;
+    bank->count = 1;
+    bank->bytes = length;
+    bank->standalone = true;
+    bank->sample_index = index;
+    sample.mode = mode & ~LOAD_MEMORY;
+    bank->samples[0] = sample;
+    publish_bank(g, bank, handles);
+    g->sound_error = 0;
+    return bank->samples[0].handle;
 }
 
 static bool voice_active(Game *g, const struct AudioVoice *v)
@@ -362,6 +512,17 @@ bool audio_bank_dispatch(Game *g, const Import *call)
     const char *name = call->name;
     uint32_t a = arg(g, 0), b = arg(g, 1);
     bool stream = !strncmp(name, "_FSOUND_Stream_", 15);
+    if (IS("_FSOUND_Sample_Load@20"))
+        return result(g, sample_load(g, (int32_t)a, b, arg(g, 2), arg(g, 3), arg(g, 4)), 20);
+    if (IS("_FSOUND_Sample_Free@4")) {
+        Sample *sample;
+        AudioBank *owner = find_sample(g, a, &sample);
+        if (owner && owner->standalone)
+            forget(g, owner);
+        else
+            g->sound_error = FMOD_INVALID_PARAM;
+        return result(g, 0, 4);
+    }
     if (IS("_FSOUND_3D_Listener_SetCurrent@8")) {
         if (a < sizeof g->listeners / sizeof *g->listeners && (!b || a < b)) {
             g->audio_listener = a;
@@ -466,6 +627,8 @@ bool audio_bank_dispatch(Game *g, const Import *call)
             bank = find_sample(g, b, &sample);
         }
         uint32_t voice = bank && (!extended || !arg(g, 2)) ? play(g, a, bank, sample, extended && arg(g, 3)) : UINT32_MAX;
+        if (voice == UINT32_MAX)
+            g->sound_error = FMOD_PLAY;
         return result(g, voice, extended ? 16 : 8);
     }
     if (IS("_FSOUND_Stream_Stop@4")) {

@@ -90,12 +90,13 @@ typedef struct {
     Constructors ctors[MAX_CTORS];
     unsigned ctor_count;
     FILE *files[MAX_FILES];
+    FILE *asset_handles[MAX_FILES];
     void *file_memory[MAX_FILES];
     char *pending_save[MAX_FILES], *save_path[MAX_FILES];
     bool archive_file[MAX_FILES];
     unsigned archive_reads, uploads;
     struct Search *searches[MAX_SEARCHES];
-    unsigned sound_driver, sound_output;
+    unsigned sound_driver, sound_output, sound_error;
     uint32_t distance_factor, audio_rate, audio_channels;
     bool audio_open, audio_dirty;
     struct AudioMixer *audio_mixer;
@@ -204,10 +205,15 @@ const void *program_data(Game *g, uint32_t handle, size_t *bytes);
 int program_source_index(Game *g, uint32_t handle);
 void program_clear_declaration(Game *g);
 bool d3dx_math_dispatch(Game *g, const char *name);
+bool d3dx_image_dispatch(Game *g, const char *name);
+Texture *d3d_texture_create(Game *g, uint32_t width, uint32_t height, uint32_t levels,
+                            uint32_t usage, uint32_t format, uint32_t pool);
+uint32_t d3d_texture_release(Game *g, Texture *texture);
 bool input_dispatch(Game *game, const Import *call);
 bool crt_dispatch(Game *game, const Import *call);
 bool file_dispatch(Game *game, const Import *call);
-void file_close_searches(Game *game);
+void file_close_all(Game *game);
+bool file_close_handle(Game *game, uint32_t handle);
 bool media_dispatch(Game *game, const Import *call);
 void media_close(Game *game);
 #endif

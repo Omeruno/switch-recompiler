@@ -541,7 +541,7 @@ void game_close(Game *game)
         free(game->pending_save[i]);
         free(game->save_path[i]);
     }
-    file_close_searches(game);
+    file_close_all(game);
     media_close(game);
     audio_bank_close(game);
     render_close(game);

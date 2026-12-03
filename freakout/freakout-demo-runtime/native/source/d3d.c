@@ -120,7 +120,7 @@ Surface *d3d_surface_lookup(Game *g, uint32_t handle, Texture **owner)
     return NULL;
 }
 
-static uint32_t drop_texture(Game *g, Texture *t)
+uint32_t d3d_texture_release(Game *g, Texture *t)
 {
     uint32_t refs = --t->refs;
     if (!refs) {
@@ -144,7 +144,7 @@ static uint32_t release_surface(Game *g, uint32_t handle, Surface *surface, Text
 {
     uint32_t refs = --surface->refs;
     if (owner) {
-        drop_texture(g, owner);
+        d3d_texture_release(g, owner);
     } else if (!refs && surface != &g->back && surface != &g->depth) {
         for (unsigned i = 0; i < MAX_SURFACES; ++i) {
             if (g->surfaces[i].handle == handle) {
@@ -337,7 +337,7 @@ static bool texture(Game *g, const char *name)
     if (IS("AddRef"))
         return result(g, ++t->refs, 4);
     if (IS("Release") && t->refs)
-        return result(g, drop_texture(g, t), 4);
+        return result(g, d3d_texture_release(g, t), 4);
     if (IS("GetType"))
         return result(g, 3, 4);
     if (IS("GetLevelCount"))
@@ -368,27 +368,18 @@ static bool texture(Game *g, const char *name)
     return false;
 }
 
-static bool create_texture(Game *g, uint32_t width, uint32_t height)
+Texture *d3d_texture_create(Game *g, uint32_t width, uint32_t height, uint32_t levels,
+                            uint32_t usage, uint32_t format, uint32_t pool)
 {
-    uint32_t levels = arg(g, 3);
-    if (!width || !height || width > 4096 || height > 4096)
-        return result(g, INVALID_CALL, 36);
-    if (!levels) {
-        uint32_t longest = width > height ? width : height;
-        levels = 32 - __builtin_clz(longest);
-    }
-    if (levels > MAX_MIPS)
-        return result(g, INVALID_CALL, 36);
     for (unsigned i = 0; i < MAX_TEXTURES; ++i) {
         Texture *t = &g->textures[i];
         if (t->handle)
             continue;
         t->handle = make_interface(g, &d3d_texture);
         if (!t->handle)
-            return false;
+            return NULL;
         t->refs = 1;
         t->levels = levels;
-        uint32_t usage = arg(g, 4), format = arg(g, 5), pool = arg(g, 6);
         for (unsigned m = 0; m < levels; ++m) {
             t->mip[m] = (Surface){.format = format, .usage = usage, .pool = pool,
                                   .width = width, .height = height, .refs = 1};
@@ -397,10 +388,25 @@ static bool create_texture(Game *g, uint32_t width, uint32_t height)
             if (height > 1)
                 height >>= 1;
         }
-        wr32(arg(g, 7), t->handle);
-        return result(g, S_OK, 36);
+        return t;
     }
-    return false;
+    return NULL;
+}
+
+static bool create_texture(Game *g, uint32_t width, uint32_t height)
+{
+    uint32_t levels = arg(g, 3), output = arg(g, 7);
+    if (!width || !height || width > 4096 || height > 4096 || !output || !game_bytes(g, output, 4))
+        return result(g, INVALID_CALL, 36);
+    if (!levels) {
+        uint32_t longest = width > height ? width : height;
+        levels = 32 - __builtin_clz(longest);
+    }
+    if (levels > MAX_MIPS)
+        return result(g, INVALID_CALL, 36);
+    Texture *texture = d3d_texture_create(g, width, height, levels, arg(g, 4), arg(g, 5), arg(g, 6));
+    wr32(output, texture ? texture->handle : 0);
+    return result(g, texture ? S_OK : 0x8007000eu, 36);
 }
 
 static Buffer *find_buffer(Game *g, uint32_t handle)
@@ -556,7 +562,7 @@ static bool device(Game *g, const char *name)
         if (next)
             ++next->refs;
         if (previous)
-            drop_texture(g, previous);
+            d3d_texture_release(g, previous);
         g->texture_slots[a] = b;
         return result(g, S_OK, 12);
     }

@@ -140,6 +140,34 @@ static bool assemble_file(Game *g)
     return result(g, INVALID_DATA, 24);
 }
 
+static bool assemble_memory(Game *g)
+{
+    uint32_t address = arg(g, 0), size = arg(g, 1), output = arg(g, 5), errors = arg(g, 6);
+    if (!output || !game_bytes(g, output, 4) || (errors && !game_bytes(g, errors, 4)))
+        return result(g, INVALID_CALL, 28);
+    wr32(output, 0);
+    if (errors)
+        wr32(errors, 0);
+    if (arg(g, 2) || arg(g, 3) || arg(g, 4))
+        return result(g, 0x80004001u, 28);
+    const uint8_t *raw = address && size && size <= 16384 ? game_bytes(g, address, size) : NULL;
+    if (!raw)
+        return result(g, INVALID_DATA, 28);
+    if (!raw[size - 1])
+        --size;
+    uint8_t digest[32];
+    hash_bytes(raw, size, digest);
+    for (size_t i = 0; i < sizeof sources / sizeof *sources; ++i) {
+        const ShaderSource *source = &sources[i];
+        if (source->raw_bytes == size && !memcmp(digest, source->digest, sizeof digest)) {
+            uint32_t handle = create(g, source->tokens, source->bytes, ASSEMBLY);
+            wr32(output, handle);
+            return result(g, handle ? 0 : OUT_OF_MEMORY, 28);
+        }
+    }
+    return result(g, INVALID_DATA, 28);
+}
+
 static size_t declaration_bytes(Game *g, uint32_t address)
 {
     static const uint8_t end[] = {255, 0, 0, 0, 17, 0, 0, 0};
@@ -325,8 +353,21 @@ bool program_dispatch(Game *g, const Import *call)
     const char *name = call->name;
     if (!strcasecmp(call->dll, "d3dx9_30.dll") && IS("D3DXLoadSurfaceFromSurface"))
         return d3dx_load_surface(g);
-    if (!strcasecmp(call->dll, "d3dx9_30.dll"))
-        return IS("D3DXAssembleShaderFromFileA") ? assemble_file(g) : d3dx_math_dispatch(g, name);
+    if (!strcasecmp(call->dll, "d3dx9_30.dll")) {
+        if (IS("D3DXAssembleShaderFromFileA"))
+            return assemble_file(g);
+        if (IS("D3DXAssembleShader"))
+            return assemble_memory(g);
+        if (IS("D3DXGetVertexShaderProfile") || IS("D3DXGetPixelShaderProfile")) {
+            if (!g->device || arg(g, 0) != g->device)
+                return result(g, 0, 4);
+            bool vertex = IS("D3DXGetVertexShaderProfile");
+            uint32_t address = vertex ? BSS + 0x740 : BSS + 0x748;
+            memcpy(guest_pointer(address), vertex ? "vs_2_0" : "ps_2_0", 7);
+            return result(g, address, 4);
+        }
+        return d3dx_image_dispatch(g, name) || d3dx_math_dispatch(g, name);
+    }
     if (!strcmp(call->dll, d3d_device.dll) && g->device && arg(g, 0) == g->device)
         return device_call(g, name);
     for (unsigned kind = 0; kind < sizeof interfaces / sizeof *interfaces; ++kind) {
