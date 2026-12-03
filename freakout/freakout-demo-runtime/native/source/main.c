@@ -104,8 +104,13 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #if FO_STEAM_EDITION
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
+#ifdef FO_STEAM_GPU_TEST
+#define BUILD_NAME "FreakOut Steam 0.1.14 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.14.log"
+#else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
+#endif
 #else
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/demo"
 #define LOG_DIR "sdmc:/switch/FreakOutNative"
@@ -206,7 +211,11 @@ int main(void)
     Game *game = calloc(1, sizeof *game);
     if (game) {
         game->controller_enabled = FO_STEAM_EDITION && !(launch_buttons & HidNpadButton_R);
+#ifdef FO_STEAM_GPU_TEST
+        game->gpu_vertex_programs = !(launch_buttons & HidNpadButton_ZL);
+#else
         game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
+#endif
         if (log) {
             fprintf(log, BUILD_NAME " startup renderer: %s\nAssets: %s\nInput: %s\nVertex processing: %s\n",
                     use_gpu ? "deko3d" : "CPU", assets,

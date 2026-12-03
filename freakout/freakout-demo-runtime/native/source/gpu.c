@@ -12,7 +12,7 @@ enum {
 };
 static const uint32_t upload_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
 
-typedef struct { int source; const uint8_t *bytes; size_t size; } GpuCode;
+typedef struct { int source; const char *name; const uint8_t *bytes; size_t size; } GpuCode;
 #include "gpu_shaders.inc"
 #define COUNT(a) (sizeof(a) / sizeof *(a))
 typedef struct {
@@ -51,7 +51,9 @@ struct NativeGpu {
     bool target_alpha, target_dirty;
     unsigned scene_x, scene_y, scene_width, scene_height;
     unsigned arena, cursor, submitted_draws, frames, vertex_shader_draws;
-    bool vertex_shaders_active;
+#ifdef FO_STEAM_GPU_TEST
+    bool vertex_program_seen[COUNT(gpu_programs)];
+#endif
     uint64_t geometry_bytes, expanded_bytes;
 };
 
@@ -106,7 +108,9 @@ static void begin(struct NativeGpu *gpu)
 {
     dkCmdBufClear(gpu->commands);
     dkCmdBufAddMemory(gpu->commands, gpu->commands_memory, gpu->arena * COMMAND_BYTES, COMMAND_BYTES);
-    dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
+    // The CPU has reclaimed this arena after its fence. Discard GPU cache lines
+    // left by the previous contents before fetching the new streams and uniforms.
+    dkCmdBufBarrier(gpu->commands, DkBarrier_Full, DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache);
     bind_target(gpu);
     if (!gpu->target_initialized) {
         const DkScissor full = {0, 0, HD_WIDTH, HD_HEIGHT};
@@ -122,12 +126,23 @@ static void begin(struct NativeGpu *gpu)
     dkCmdBufBindSamplerDescriptorSet(gpu->commands, descriptors + sampler_offset(), SAMPLER_COUNT);
 }
 
-static bool submit(struct NativeGpu *gpu)
+static bool submit_commands(struct NativeGpu *gpu)
 {
+    if (dkQueueIsInErrorState(gpu->queue))
+        return false;
+    if (gpu->cursor && dkMemBlockFlushCpuCache(gpu->upload, gpu->arena * UPLOAD_BYTES, gpu->cursor) != DkResult_Success)
+        return false;
     DkCmdList list = dkCmdBufFinishList(gpu->commands);
     if (!list)
         return false;
     dkQueueSubmitCommands(gpu->queue, list);
+    return !dkQueueIsInErrorState(gpu->queue);
+}
+
+static bool submit(struct NativeGpu *gpu)
+{
+    if (!submit_commands(gpu))
+        return false;
     dkQueueWaitIdle(gpu->queue);
     if (dkQueueIsInErrorState(gpu->queue))
         return false;
@@ -223,7 +238,7 @@ bool gpu_start(Game *game)
     gpu->queue = dkQueueCreate(&queue);
     gpu->commands = dkCmdBufCreate(&commands);
     gpu->commands_memory = memory(gpu, COMMAND_BYTES * FRAME_COUNT, upload_flags);
-    gpu->upload = memory(gpu, UPLOAD_BYTES * FRAME_COUNT, upload_flags);
+    gpu->upload = memory(gpu, UPLOAD_BYTES * FRAME_COUNT, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
     gpu->descriptors = memory(gpu, sampler_offset() + SAMPLER_COUNT * sizeof(DkSamplerDescriptor), upload_flags);
     gpu->color_memory = image(gpu, &gpu->color, HD_WIDTH, HD_HEIGHT, DkImageFormat_RGBA8_Unorm,
                               DkImageFlags_UsageRender);
@@ -364,6 +379,10 @@ static bool download(struct NativeGpu *gpu, const DkImage *image, unsigned width
 bool gpu_present(Game *game)
 {
     struct NativeGpu *gpu = game->gpu;
+    if (dkQueueIsInErrorState(gpu->queue)) {
+        fprintf(game->log, "deko3d: queue already failed before image acquire at Present #%u\n", game->presents);
+        return false;
+    }
     if (!gpu->swapchain && !create_output(gpu))
         return gpu_fallback(game, "could not create the 720p swapchain");
     int slot = dkQueueAcquireImage(gpu->queue, gpu->swapchain);
@@ -376,14 +395,9 @@ bool gpu_present(Game *game)
     DkImageRect full = {0, 0, 0, HD_WIDTH, HD_HEIGHT, 1};
     dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
     dkCmdBufCopyImage(gpu->commands, &src, &full, &dst, &full, 0);
-    DkCmdList list = dkCmdBufFinishList(gpu->commands);
-    if (!list) {
-        fprintf(game->log, "deko3d: empty present command list at Present #%u\n", game->presents);
-        return false;
-    }
-    dkQueueSubmitCommands(gpu->queue, list);
-    if (dkQueueIsInErrorState(gpu->queue)) {
-        fprintf(game->log, "deko3d: queue failed after submit at Present #%u\n", game->presents);
+    if (!submit_commands(gpu)) {
+        fprintf(game->log, "deko3d: could not submit Present #%u (%u draws, %u native vertex, %u upload bytes)\n",
+                game->presents, gpu->submitted_draws, gpu->vertex_shader_draws, gpu->cursor);
         return false;
     }
     dkQueueSignalFence(gpu->queue, &gpu->frame_fences[gpu->arena], false);
@@ -637,6 +651,23 @@ static unsigned gpu_program(int source)
     return i;
 }
 
+static bool stage_indices(uint16_t *destination, const GpuGeometry *geometry, bool rebase)
+{
+    if (!rebase) {
+        memcpy(destination, geometry->indices, geometry->index_count * sizeof *destination);
+        return true;
+    }
+    const uint8_t *source = geometry->indices;
+    for (unsigned i = 0; i < geometry->index_count; ++i, source += geometry->index_size) {
+        uint32_t index = 0;
+        memcpy(&index, source, geometry->index_size);
+        if (index < geometry->minimum || index - geometry->minimum >= geometry->count)
+            return false;
+        destination[i] = index - geometry->minimum;
+    }
+    return true;
+}
+
 bool gpu_draw(Game *game, const GpuGeometry *geometry,
               const Surface *const textures[16], unsigned sampler_mask)
 {
@@ -673,23 +704,24 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     }
 
     unsigned bytes = geometry->count * geometry->stride;
-    unsigned index_bytes = geometry->index_count * geometry->index_size;
-    unsigned index_offset = align_up(bytes, 256);
-    unsigned fragment_offset = align_up(index_offset + index_bytes, 256);
-    unsigned vertex_offset = align_up(fragment_offset + (game->pixel_shader ? sizeof game->pixel_constants : 0), 256);
+    unsigned index_bytes = geometry->index_size ? geometry->index_count * sizeof(uint16_t) : 0;
+    unsigned index_offset = align_up(bytes, DK_UNIFORM_BUF_ALIGNMENT);
+    unsigned fragment_offset = align_up(index_offset + index_bytes, DK_UNIFORM_BUF_ALIGNMENT);
+    unsigned vertex_offset = align_up(fragment_offset + (game->pixel_shader ? sizeof game->pixel_constants : 0),
+                                      DK_UNIFORM_BUF_ALIGNMENT);
     struct {
         ShaderVec registers[256];
         uint32_t flags[4];
     } vertex_uniforms;
-    unsigned uniform_bytes = align_up(sizeof vertex_uniforms, 256);
+    unsigned uniform_bytes = align_up(sizeof vertex_uniforms, DK_UNIFORM_BUF_ALIGNMENT);
     unsigned upload_bytes = native_vertex ? vertex_offset + uniform_bytes : vertex_offset;
     unsigned offset;
     if (!reserve(gpu, upload_bytes, &offset))
         return false;
     uint8_t *upload = dkMemBlockGetCpuAddr(gpu->upload);
+    if (index_bytes && !stage_indices((uint16_t *)(upload + offset + index_offset), geometry, native_vertex))
+        return false;
     memcpy(upload + offset, geometry->vertices, bytes);
-    if (index_bytes)
-        memcpy(upload + offset + index_offset, geometry->indices, index_bytes);
     if (game->pixel_shader)
         memcpy(upload + offset + fragment_offset, game->pixel_constants, sizeof game->pixel_constants);
     if (native_vertex) {
@@ -708,14 +740,16 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address + vertex_offset, uniform_bytes);
     if (sampler_mask)
         dkCmdBufBindTextures(commands, DkStage_Fragment, 0, handles, 16);
-    DkVtxAttribState attributes[16] = {0};
+    DkVtxAttribState attributes[16];
     unsigned attribute_count = native_vertex ? COUNT(attributes) : SHADER_VARYINGS + 1;
     static const DkVtxAttribSize attribute_sizes[] = {
         DkVtxAttribSize_1x32, DkVtxAttribSize_2x32, DkVtxAttribSize_3x32, DkVtxAttribSize_4x32, DkVtxAttribSize_4x8,
     };
     for (unsigned i = 0; i < attribute_count; ++i) {
         if (native_vertex && !geometry->attributes[i].present) {
-            attributes[i].isFixed = true;
+            attributes[i] = (DkVtxAttribState){
+                .isFixed = true, .size = DkVtxAttribSize_1x32, .type = DkVtxAttribType_Float,
+            };
             continue;
         }
         bool color = native_vertex && geometry->attributes[i].type == 4;
@@ -769,19 +803,22 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     dkColorWriteStateSetMask(&mask, 0, game->raster[D3D_COLOR_WRITE_ENABLE] & channels);
     dkCmdBufBindColorWriteState(commands, &mask);
     if (index_bytes) {
-        DkIdxFormat format = geometry->index_size == 4 ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16;
-        dkCmdBufBindIdxBuffer(commands, format, address + index_offset);
-        dkCmdBufDrawIndexed(commands, geometry->primitive, geometry->index_count, 1, 0,
-                           -(int32_t)geometry->minimum, 0);
+        dkCmdBufBindIdxBuffer(commands, DkIdxFormat_Uint16, address + index_offset);
+        dkCmdBufDrawIndexed(commands, geometry->primitive, geometry->index_count, 1, 0, 0, 0);
     } else {
         dkCmdBufDraw(commands, geometry->primitive, geometry->count, 1, 0, 0);
     }
     if (native_vertex) {
         ++gpu->vertex_shader_draws;
-        if (!gpu->vertex_shaders_active) {
-            gpu->vertex_shaders_active = true;
-            fprintf(game->log, "Live deko3d vertex shaders active at Present #%u\n", game->presents);
+#ifdef FO_STEAM_GPU_TEST
+        if (!gpu->vertex_program_seen[vertex_program]) {
+            gpu->vertex_program_seen[vertex_program] = true;
+            fprintf(game->log, "deko3d vertex %s with %s at Present #%u, %u vertices, %u indices, stride %u, skin %u\n",
+                    gpu_programs[vertex_program].name, gpu_programs[fragment_program].name, game->presents,
+                    geometry->count, index_bytes ? geometry->index_count : 0, geometry->stride, geometry->software_skin);
+            fflush(game->log);
         }
+#endif
     }
     gpu->geometry_bytes += bytes + index_bytes;
     unsigned expanded = geometry->primitive == DkPrimitive_Triangles ? geometry->index_count :

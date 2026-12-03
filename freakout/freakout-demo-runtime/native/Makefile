@@ -68,6 +68,13 @@ BUILD := build-steam
 GENERATED := generated-steam
 APP_TITLE := FreakOut Extreme Freeride (Steam architecture test)
 APP_VERSION := 0.1.13
+ifeq ($(STEAM_GPU),1)
+TARGET := FreakOutSteamGpu
+BUILD := build-steam-gpu
+APP_TITLE := FreakOut Extreme Freeride (Steam GPU test)
+APP_VERSION := 0.1.14
+DEFINES += -DFO_STEAM_GPU_TEST=1
+endif
 endif
 SOURCES := source $(GENERATED)
 INCLUDES := $(GENERATED) ../switch

@@ -730,16 +730,6 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
     if (g->gpu && (g->raster[52] || !gpu_set_target(g, target.surface, target.depth_surface)))
         valid = gpu_fallback(g, "unsupported draw target or stencil state");
     if (valid && g->gpu && g->gpu_vertex_programs && programmable && g->vertex_shader && g->pixel_shader) {
-        if (minimum > INT32_MAX)
-            return false;
-        for (unsigned i = 0; ib && i < index_count; ++i) {
-            const uint8_t *index = indices + i * index_size;
-            uint32_t id = get16(index);
-            if (index_size == 4)
-                id |= (uint32_t)get16(index + 2) << 16;
-            if (id < minimum || id - minimum >= count)
-                return false;
-        }
         const GpuGeometry geometry = {
             .vertices = vertices, .indices = indices, .count = count, .stride = g->stride,
             .index_count = index_count, .index_size = index_size, .primitive = type, .minimum = minimum,

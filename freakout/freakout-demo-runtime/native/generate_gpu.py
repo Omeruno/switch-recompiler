@@ -1,5 +1,6 @@
 """Compile the live renderer's built-in shaders and the game's DX9 programs."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -40,22 +41,23 @@ def compile_program(uam, temporary, stage, code):
 def generate(assets, output, uam):
     shader_dir = assets / 'Data/Common/Shaders/DX9'
     shaders = [path for path in sorted(shader_dir.iterdir()) if path.suffix.lower() in ('.vsh', '.psh')]
-    programs = [(-3, 'vert', passthrough()), (-2, 'frag', fixed(False)), (-1, 'frag', fixed(True))]
+    programs = [(-3, 'passthrough', 'vert', passthrough()),
+                (-2, 'solid', 'frag', fixed(False)), (-1, 'textured', 'frag', fixed(True))]
     for i, path in enumerate(shaders):
         shader = assemble(path.read_text(encoding='latin1'))
         if shader.kind == 'v':
-            programs.append((i, 'vert', translate(shader, native_vertex=True)))
+            programs.append((i, path.name, 'vert', translate(shader, native_vertex=True)))
         elif not any(token & 65535 == 31 and register_type(words[1]) == 10 and
                (words[0] >> 27 & 15) != 2 for token, words in commands(shader)):
-            programs.append((i, 'frag', translate(shader)))
+            programs.append((i, path.name, 'frag', translate(shader)))
     declarations, catalog = [], []
     with tempfile.TemporaryDirectory(prefix='freakout-gpu-') as scratch:
-        for i, (source, stage, code) in enumerate(programs):
+        for i, (source, name, stage, code) in enumerate(programs):
             blob = compile_program(uam, Path(scratch), stage, code)
             rows = [', '.join(f'0x{byte:02x}' for byte in blob[at:at + 16]) for at in range(0, len(blob), 16)]
             data = ',\n    '.join(rows)
             declarations.append(f'static const uint8_t gpu_code_{i}[] = {{\n    {data}\n}};')
-            catalog.append(f'    {{{source}, gpu_code_{i}, sizeof gpu_code_{i}}},')
+            catalog.append(f'    {{{source}, {json.dumps(name)}, gpu_code_{i}, sizeof gpu_code_{i}}},')
     output.write_text('\n'.join((*declarations, 'static const GpuCode gpu_programs[] = {', *catalog, '};', '')))
     print(f'Compiled {len(programs) - 3} DX9 programs and three built-in programs.')
 

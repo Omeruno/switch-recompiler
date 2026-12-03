@@ -194,7 +194,14 @@ def translate(shader, *, native_vertex=False):
     code += ['vec4 load_constant(int index) {']
     for i, components in sorted(definitions.items()):
         code.append(f'    if (index == {i}) return vec4({", ".join(map(str, components))});')
-    code += [f'    return index >= 0 && index < {limit} ? constants[index] : vec4(0.0);', '}', 'void main() {']
+    if vertex:
+        # Keep the actual uniform load in bounds even when the GPU lowers the
+        # conditional to a select and executes the load for every lane.
+        code.append(f'    vec4 value = constants[clamp(index, 0, {limit - 1})];')
+        code.append(f'    return index >= 0 && index < {limit} ? value : vec4(0.0);')
+    else:
+        code.append(f'    return index >= 0 && index < {limit} ? constants[index] : vec4(0.0);')
+    code += ['}', 'void main() {']
     code += [f'    vec4 r{i} = vec4(0.0);' for i in range(32)]
     if vertex:
         if native_vertex:
