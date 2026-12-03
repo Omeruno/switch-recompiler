@@ -73,7 +73,7 @@ TARGET := FreakOutSteamGpu
 BUILD := build-steam-gpu
 APP_TITLE := FreakOut Extreme Freeride (Steam GPU test)
 APP_VERSION := 0.1.14
-DEFINES += -DFO_STEAM_GPU_TEST=1
+CFLAGS += -DFO_STEAM_GPU_TEST=1
 endif
 endif
 SOURCES := source $(GENERATED)
