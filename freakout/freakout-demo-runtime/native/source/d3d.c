@@ -279,6 +279,10 @@ static bool unlock(Game *g, Surface *s, unsigned level, unsigned pop)
     s->decoded = NULL;
     if (block_bytes(s->format)) {
         ++g->uploads;
+#ifdef __SWITCH__
+        if (g->presents >= 8)
+            return result(g, S_OK, pop);
+#endif
         unsigned size = surface_bytes(s);
         fprintf(g->log, "DXT%c mip=%u size=%u sha256=", (int)(s->format >> 24), level, size);
         log_hash(g->log, guest_pointer(s->data), size);

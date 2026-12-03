@@ -225,6 +225,11 @@ bool thread_dispatch(Game *g, const Import *call)
     const char *name = call->name;
     GuestThread *active = &g->threads[g->current_thread];
     uint32_t a = arg(g, 0);
+    if (IS("InitializeCriticalSection") || IS("EnterCriticalSection") ||
+        IS("LeaveCriticalSection") || IS("DeleteCriticalSection"))
+        return critical(g, name, a);
+    if (IS("WaitForSingleObject"))
+        return wait_one(g, a, arg(g, 1), 8);
     if (IS("GetCurrentThreadId"))
         return result(g, g->current_thread + 1, 0);
     if (IS("GetLastError"))
@@ -247,11 +252,6 @@ bool thread_dispatch(Game *g, const Import *call)
         result(g, 0, 4);
         return switch_thread(g);
     }
-    if (IS("InitializeCriticalSection") || IS("EnterCriticalSection") ||
-        IS("LeaveCriticalSection") || IS("DeleteCriticalSection"))
-        return critical(g, name, a);
-    if (IS("WaitForSingleObject"))
-        return wait_one(g, a, arg(g, 1), 8);
     if (IS("WaitForMultipleObjects")) {
         uint32_t handles[MAX_WAIT];
         const uint8_t *list = a <= MAX_WAIT ? game_bytes(g, arg(g, 1), a * sizeof(uint32_t)) : NULL;

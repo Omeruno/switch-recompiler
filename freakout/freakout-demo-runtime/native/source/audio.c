@@ -378,6 +378,26 @@ bool audio_bank_dispatch(Game *g, const Import *call)
         g->audio_dirty = true;
         return result(g, 0, 32);
     }
+    if (IS("_FSOUND_3D_Listener_GetAttributes@32")) {
+        unsigned slot = g->audio_listener;
+        const float *const values[] = {
+            g->listeners[slot].position, g->listeners[slot].velocity,
+            &g->listeners[slot].forward[0], &g->listeners[slot].forward[1], &g->listeners[slot].forward[2],
+            &g->listeners[slot].up[0], &g->listeners[slot].up[1], &g->listeners[slot].up[2],
+        };
+        for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) {
+            uint32_t output = arg(g, i);
+            unsigned bytes = (i < 2 ? 3 : 1) * sizeof(float);
+            if (output && !game_bytes(g, output, bytes))
+                return false;
+        }
+        for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) {
+            uint32_t output = arg(g, i);
+            if (output)
+                memcpy(guest_pointer(output), values[i], (i < 2 ? 3 : 1) * sizeof(float));
+        }
+        return result(g, 0, 32);
+    }
     if (IS("_FMUSIC_LoadSongEx@24") && !b && !arg(g, 2) && !arg(g, 4) && !arg(g, 5))
         return result(g, bank_open(g, a, arg(g, 3), false), 24);
     if (IS("_FSOUND_Stream_Open@16") && !arg(g, 2) && !arg(g, 3))
@@ -490,6 +510,17 @@ bool audio_bank_dispatch(Game *g, const Import *call)
             g->audio_dirty = true;
         }
         return result(g, updated, 12);
+    }
+    if (IS("_FSOUND_3D_GetAttributes@12")) {
+        uint32_t velocity = arg(g, 2);
+        unsigned bytes = 3 * sizeof(float);
+        if (!active || (b && !game_bytes(g, b, bytes)) || (velocity && !game_bytes(g, velocity, bytes)))
+            return result(g, 0, 12);
+        if (b)
+            memcpy(guest_pointer(b), voice->position, bytes);
+        if (velocity)
+            memcpy(guest_pointer(velocity), voice->velocity, bytes);
+        return result(g, 1, 12);
     }
     if (IS("_FSOUND_Sample_SetMinMaxDistance@12") || IS("_FSOUND_3D_SetMinMaxDistance@12")) {
         float minimum = rdf32(g->cpu.esp + 8), maximum = rdf32(g->cpu.esp + 12);

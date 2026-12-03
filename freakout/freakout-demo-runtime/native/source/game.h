@@ -82,6 +82,7 @@ typedef struct {
     uint64_t file_bytes;
     bool winmain;
     Import imports[MAX_IMPORTS];
+    uint8_t import_handlers[MAX_IMPORTS];
     size_t import_count;
     struct { const Methods *methods; uint32_t address; } vtables[32];
     size_t vtable_count;

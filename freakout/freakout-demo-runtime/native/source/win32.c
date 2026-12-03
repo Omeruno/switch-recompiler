@@ -2,15 +2,42 @@
 #include <string.h>
 #include <strings.h>
 
+enum { PROCESS_HEAP_HANDLE = 0xa00, HEAP_NO_SERIALIZE = 0x01, HEAP_ZERO_MEMORY = 0x08 };
+
 bool win32_dispatch(Game *g, const Import *call)
 {
     const char *name = call->name;
     #define IS(s) (!strcmp(name, (s)))
     uint32_t a = arg(g, 0);
+    if (IS("InterlockedExchange") || IS("InterlockedIncrement") || IS("InterlockedDecrement")) {
+        uint32_t previous = rd32(a);
+        uint32_t next = IS("InterlockedExchange") ? arg(g, 1) : previous + (IS("InterlockedIncrement") ? 1 : -1);
+        wr32(a, next);
+        return result(g, IS("InterlockedExchange") ? previous : next, IS("InterlockedExchange") ? 8 : 4);
+    }
     if (IS("GetModuleHandleA") && !a)
         return result(g, PE_BASE, 4);
     if (IS("GetCurrentProcessId"))
         return result(g, 1, 0);
+    if (IS("GetProcessHeap"))
+        return result(g, PROCESS_HEAP_HANDLE, 0);
+    if (IS("HeapAlloc")) {
+        uint32_t flags = arg(g, 1), size = arg(g, 2);
+        if (a != PROCESS_HEAP_HANDLE || (flags & ~(HEAP_NO_SERIALIZE | HEAP_ZERO_MEMORY)))
+            return result(g, 0, 12);
+        uint32_t memory = allocate(g, size);
+        if (memory && size && (flags & HEAP_ZERO_MEMORY))
+            memset(guest_pointer(memory), 0, size);
+        return result(g, memory, 12);
+    }
+    if (IS("HeapFree")) {
+        uint32_t memory = arg(g, 2);
+        bool valid = a == PROCESS_HEAP_HANDLE && !(arg(g, 1) & ~HEAP_NO_SERIALIZE) &&
+                     memory < RESOURCE_HEAP_START && release(g, memory);
+        if (!valid)
+            g->threads[g->current_thread].last_error = 87;
+        return result(g, valid, 12);
+    }
     uint64_t ticks = g->presents < 136 ? 1 : 1 + (uint64_t)(g->presents - 136) * 16667;
     if (IS("GetTickCount"))
         return result(g, g->presents < 136 ? 1 : (uint32_t)(ticks / 1000), 0);
@@ -38,12 +65,6 @@ bool win32_dispatch(Game *g, const Import *call)
         wr32(a + 12, 2600);
         wr32(a + 16, 2);
         return result(g, 1, 4);
-    }
-    if (IS("InterlockedExchange") || IS("InterlockedIncrement") || IS("InterlockedDecrement")) {
-        uint32_t previous = rd32(a);
-        uint32_t next = IS("InterlockedExchange") ? arg(g, 1) : previous + (IS("InterlockedIncrement") ? 1 : -1);
-        wr32(a, next);
-        return result(g, IS("InterlockedExchange") ? previous : next, IS("InterlockedExchange") ? 8 : 4);
     }
     if (IS("ShowCursor")) {
         g->cursor_count += a ? 1 : -1;

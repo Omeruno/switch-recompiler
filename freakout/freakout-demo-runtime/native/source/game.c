@@ -322,8 +322,10 @@ bool asset_path(const Game *game, const char *name, char path[1024])
 FILE *open_asset(const Game *game, const char *name)
 {
     char path[1024];
-    if (!asset_path(game, name, path))
+    if (!asset_path(game, name, path)) {
+        errno = EINVAL;
         return NULL;
+    }
     FILE *file = fopen(path, "rb");
     if (file || errno != ENOENT)
         return file;
@@ -339,6 +341,7 @@ FILE *open_asset(const Game *game, const char *name)
         char candidate[1024] = {0};
         unsigned matches = 0;
         struct dirent *item;
+        errno = 0;
         while ((item = readdir(directory))) {
             if (strlen(item->d_name) != count || strncasecmp(item->d_name, part, count))
                 continue;
@@ -349,9 +352,16 @@ FILE *open_asset(const Game *game, const char *name)
                 break;
             }
         }
+        int error = errno;
         closedir(directory);
-        if (matches != 1 || length + count + 1 >= sizeof resolved)
+        if (error || matches != 1) {
+            errno = error ? error : matches ? EEXIST : ENOENT;
             return NULL;
+        }
+        if (length + count + 1 >= sizeof resolved) {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
         resolved[length++] = '/';
         memcpy(resolved + length, candidate, count + 1);
         length += count;
@@ -433,6 +443,30 @@ static bool skin_hook(uint32_t address)
     return FO_SKIN_DEFORM && (address == FO_SKIN_DEFORM || address == FO_SKIN_MATRICES);
 }
 
+static bool dispatch_import(Game *game, unsigned slot)
+{
+    const Import *call = &game->imports[slot];
+    static bool (*const handlers[])(Game *, const Import *) = {
+        d3d_dispatch, input_dispatch, thread_dispatch, win32_dispatch,
+        crt_dispatch, media_dispatch, file_dispatch,
+    };
+    unsigned cached = game->import_handlers[slot];
+    if (cached && handlers[cached - 1](game, call))
+        return true;
+    if (!cached && !strcmp(call->name, "_initterm") && game->ctor_count < MAX_CTORS) {
+        uint32_t first = arg(game, 0), end = arg(game, 1), stack = game->cpu.esp;
+        game->ctors[game->ctor_count++] = (Constructors){first, end, stack, rd32(stack)};
+        return next_constructor(game);
+    }
+    for (unsigned i = 0; i < COUNT(handlers); ++i) {
+        if (cached != i + 1 && handlers[i](game, call)) {
+            game->import_handlers[slot] = i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool game_step(Game *game)
 {
     game->recent[game->recent_count++ % COUNT(game->recent)] = game->cpu.eip;
@@ -469,26 +503,17 @@ bool game_step(Game *game)
     if (address == INPUT_ENUM_RETURN)
         return input_enum_return(game);
     if (address >= API_BASE && !(address & 15) && (address - API_BASE) / 16 < game->import_count) {
-        const Import *call = &game->imports[(address - API_BASE) / 16];
+        unsigned slot = (address - API_BASE) / 16;
         game->calls++;
         unsigned previous = game->current_thread;
-        bool handled;
-        if (!strcmp(call->name, "_initterm") && game->ctor_count < MAX_CTORS) {
-            uint32_t first = arg(game, 0), end = arg(game, 1), stack = game->cpu.esp;
-            game->ctors[game->ctor_count++] = (Constructors){first, end, stack, rd32(stack)};
-            handled = next_constructor(game);
-        } else {
-            handled = d3d_dispatch(game, call) || input_dispatch(game, call) ||
-                      thread_dispatch(game, call) || win32_dispatch(game, call) || crt_dispatch(game, call) ||
-                      media_dispatch(game, call) || file_dispatch(game, call);
-        }
-        if (handled) {
+        if (dispatch_import(game, slot)) {
             if (game->thread_count > 1 && previous == game->current_thread && ++game->import_slice >= 8192) {
                 ++game->clock;
                 return switch_thread(game);
             }
             return true;
         }
+        const Import *call = &game->imports[slot];
         fprintf(game->log, "Unhandled import %s!%s at %08x from %08x\n",
                 call->dll, call->name, address, rd32(game->cpu.esp));
     } else {

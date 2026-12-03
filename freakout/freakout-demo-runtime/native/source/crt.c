@@ -25,6 +25,54 @@ static bool fopen_failure(Game *game, int error)
     return result(game, 0, 0);
 }
 
+static void log_lua_error(Game *game, uint32_t buffer)
+{
+    if (!FO_STEAM_EDITION || rd32(game->cpu.esp) != 0x006661c1)
+        return;
+    uint32_t state = arg(game, 3);
+    if (!state || !game_bytes(game, state, 0x5c) || rd32(state + 0x58) != buffer - 4)
+        return;
+    uint32_t top = rd32(state + 8);
+    unsigned status = arg(game, 4);
+    fprintf(game->log, "Lua protected error %u at Present #%u", status, game->presents);
+    if (top >= 16 && game_bytes(game, top - 16, 16) && rd32(top - 16) == 4) {
+        uint32_t string = rd32(top - 8);
+        if (string && game_bytes(game, string, 16)) {
+            unsigned bytes = rd32(string + 12);
+            if (bytes > 240)
+                bytes = 240;
+            const char *text = (const char *)game_bytes(game, string + 16, bytes);
+            if (text)
+                fprintf(game->log, ": %.*s", (int)bytes, text);
+        }
+    }
+    fputc('\n', game->log);
+    fflush(game->log);
+}
+
+static bool guest_longjmp(Game *game, uint32_t buffer, uint32_t value)
+{
+    if (!buffer || !game_bytes(game, buffer, 40))
+        return false;
+    log_lua_error(game, buffer);
+    const uint32_t stack = rd32(buffer + 16), target = rd32(buffer + 20);
+    // MSVCR71 _setjmp3 records a VC20 marker and an optional SEH unwind callback.
+    // Restore directly when no Windows exception frames have to be unwound.
+    if (rd32(buffer + 24) != rd32(0) || rd32(buffer + 32) != 0x56433230 || rd32(buffer + 36) ||
+        stack < game->cpu.esp || !game_bytes(game, stack, 4) || !has_block(target)) {
+        fprintf(game->log, "Cannot restore MSVCR71 jump buffer %08x (target %08x)\n", buffer, target);
+        return false;
+    }
+    game->cpu.ebp = rd32(buffer);
+    game->cpu.ebx = rd32(buffer + 4);
+    game->cpu.edi = rd32(buffer + 8);
+    game->cpu.esi = rd32(buffer + 12);
+    game->cpu.esp = stack + 4;
+    game->cpu.eip = target;
+    game->cpu.eax = value ? value : 1;
+    return true;
+}
+
 static int replace_save(const char *pending, const char *path)
 {
     if (!rename(pending, path))
@@ -101,8 +149,14 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
             file = open_level_script(g, filename, !strcmp(method, "r"), &memory);
             error = errno;
         }
-        if (!file)
+        if (!file) {
+            size_t length = strlen(filename);
+            if (length >= 4 && !strcasecmp(filename + length - 4, ".lua")) {
+                fprintf(g->log, "Lua fopen failed: %s (%s)\n", filename, strerror(error));
+                fflush(g->log);
+            }
             return fopen_failure(g, error);
+        }
     }
     if (!file)
         return result(g, 0, 0);
@@ -146,6 +200,14 @@ static unsigned file_index(const Game *g, uint32_t handle)
 static bool file_call(Game *g, const char *name, uint32_t arguments, uint32_t handle)
 {
     unsigned slot = file_index(g, handle);
+    if (handle == CRT_IOB + CRT_FILE_SIZE || handle == CRT_IOB + 2 * CRT_FILE_SIZE) {
+        if (!strcmp(name, "fputc"))
+            return result(g, fputc((int)arguments, g->log), 0);
+        if (!strcmp(name, "fputs"))
+            return result(g, fputs(str(arguments), g->log), 0);
+        if (!strcmp(name, "fflush"))
+            return result(g, fflush(g->log), 0);
+    }
     if (slot == MAX_FILES)
         return false;
     FILE *file = g->files[slot];
@@ -183,6 +245,28 @@ static bool file_call(Game *g, const char *name, uint32_t arguments, uint32_t ha
     }
     if (!strcmp(name, "ftell"))
         return result(g, ftell(file), 0);
+    if (!strcmp(name, "fgets")) {
+        int size = (int32_t)arg(g, 1);
+        char *data = size > 0 ? (char *)game_bytes(g, arguments, size) : NULL;
+        if (!data)
+            return result(g, 0, 0);
+        bool read = fgets(data, size, file) != NULL;
+        if (read)
+            g->file_bytes += strlen(data);
+        uint32_t flags = (feof(file) ? 0x10 : 0) | (ferror(file) ? 0x20 : 0);
+        wr32(handle + 12, rd32(handle + 12) | flags);
+        return result(g, read ? arguments : 0, 0);
+    }
+    if (!strcmp(name, "fflush"))
+        return result(g, fflush(file), 0);
+    if (!strcmp(name, "fputc") || !strcmp(name, "fputs")) {
+        if (!pending)
+            return result(g, UINT32_MAX, 0);
+        int value = !strcmp(name, "fputc") ? fputc((int)arguments, file) : fputs(str(arguments), file);
+        if (value == EOF && ferror(file))
+            wr32(handle + 12, rd32(handle + 12) | 0x20);
+        return result(g, value, 0);
+    }
     if (!strcmp(name, "getc") || !strcmp(name, "fgetc")) {
         int value = fgetc(file);
         if (value == EOF) {
@@ -396,6 +480,14 @@ bool crt_dispatch(Game *g, const Import *call)
     const char *name = call->name;
     #define IS(s) (!strcmp(name, (s)))
     uint32_t a = arg(g, 0);
+    if (IS("memchr")) {
+        uint32_t n = arg(g, 2);
+        const unsigned char *source = game_bytes(g, a, n);
+        if (!source)
+            return false;
+        const unsigned char *found = memchr(source, arg(g, 1), n);
+        return result(g, found ? a + (found - source) : 0, 0);
+    }
     if (IS("__p__fmode") || IS("__p__commode"))
         return result(g, BSS + (IS("__p__fmode") ? 8 : 12), 0);
     if (IS("__set_app_type")) {
@@ -444,14 +536,30 @@ bool crt_dispatch(Game *g, const Import *call)
     }
     if (IS("free") || IS("??3@YAXPAX@Z") || IS("??_V@YAXPAX@Z"))
         return release(g, a) && result(g, 0, 0);
-    if (IS("realloc"))
-        return result(g, reallocate(g, a, arg(g, 1)), 0);
+    if (IS("realloc")) {
+        uint32_t size = arg(g, 1), pointer = reallocate(g, a, size);
+        if (!pointer && size)
+            fprintf(g->log, "Guest realloc failed: %08x to %u bytes (%zu live spans)\n",
+                    a, size, g->heap.span_count);
+        return result(g, pointer, 0);
+    }
     if (IS("fopen"))
         return open_file(g, a, arg(g, 1));
     if (IS("sscanf"))
         return scan(g, str(a), str(arg(g, 1)));
     if (IS("fread") || IS("fwrite") || IS("fseek") || IS("ftell") || IS("fclose"))
         return file_call(g, name, a, IS("fread") || IS("fwrite") ? arg(g, 3) : a);
+    if (IS("fgets") || IS("fputc") || IS("fputs"))
+        return file_call(g, name, a, arg(g, IS("fgets") ? 2 : 1));
+    if (IS("fflush")) {
+        if (a)
+            return file_call(g, name, a, a);
+        int status = fflush(g->log);
+        for (unsigned i = 0; i < MAX_FILES; ++i)
+            if (g->pending_save[i] && fflush(g->files[i]))
+                status = EOF;
+        return result(g, status, 0);
+    }
     if (IS("getc") || IS("fgetc") || IS("ungetc"))
         return file_call(g, name, a, IS("ungetc") ? arg(g, 1) : a);
     if (IS("time")) {
@@ -490,11 +598,18 @@ bool crt_dispatch(Game *g, const Import *call)
         return result(g, strlen(str(a)), 0);
     if (IS("atoi"))
         return result(g, atoi(str(a)), 0);
-    if (IS("strchr") || IS("strstr")) {
+    if (IS("strchr") || IS("strrchr") || IS("strstr") || IS("strpbrk")) {
         const char *text = str(a);
-        const char *position = IS("strchr") ? strchr(text, arg(g, 1)) : strstr(text, str(arg(g, 1)));
+        uint32_t second = arg(g, 1);
+        const char *position;
+        if (IS("strchr")) position = strchr(text, second);
+        else if (IS("strrchr")) position = strrchr(text, second);
+        else if (IS("strpbrk")) position = strpbrk(text, str(second));
+        else position = strstr(text, str(second));
         return result(g, position ? a + (position - text) : 0, 0);
     }
+    if (IS("strcspn"))
+        return result(g, strcspn(str(a), str(arg(g, 1))), 0);
     if (IS("qsort") && has_block(guest_qsort)) {
         g->cpu.eip = guest_qsort;
         return true;
@@ -503,6 +618,8 @@ bool crt_dispatch(Game *g, const Import *call)
         g->cpu.eip = guest_setjmp3;
         return true;
     }
+    if (IS("longjmp"))
+        return guest_longjmp(g, a, arg(g, 1));
     if (IS("_mkdir")) {
         char path[1024];
         if (strcasecmp(str(a), "Data\\User") && strcasecmp(str(a), "Data/User"))
@@ -575,10 +692,10 @@ bool crt_dispatch(Game *g, const Import *call)
         memset(target, arg(g, 1), arg(g, 2));
         return result(g, a, 0);
     }
-    if (IS("_CIfmod")) {
-        double divisor = fpop(&g->cpu);
-        double dividend = fpop(&g->cpu);
-        fpush(&g->cpu, fmod(dividend, divisor));
+    if (IS("_CIfmod") || IS("_CIpow")) {
+        double right = fpop(&g->cpu);
+        double left = fpop(&g->cpu);
+        fpush(&g->cpu, IS("_CIfmod") ? fmod(left, right) : pow(left, right));
         return result(g, 0, 0);
     }
     if (IS("_CIasin") || IS("_CIacos")) {
@@ -586,16 +703,29 @@ bool crt_dispatch(Game *g, const Import *call)
         fpush(&g->cpu, IS("_CIasin") ? asin(value) : acos(value));
         return result(g, 0, 0);
     }
-    if (IS("memchr")) {
-        uint32_t n = arg(g, 2);
-        const unsigned char *source = game_bytes(g, a, n);
-        if (!source)
-            return false;
-        const unsigned char *found = memchr(source, arg(g, 1), n);
-        return result(g, found ? a + (found - source) : 0, 0);
+    if (IS("ceil") || IS("floor")) {
+        double value = rdf64(g->cpu.esp + 4);
+        fpush(&g->cpu, IS("ceil") ? ceil(value) : floor(value));
+        return result(g, 0, 0);
     }
-    if (IS("ceil")) {
-        fpush(&g->cpu, ceil(rdf64(g->cpu.esp + 4)));
+    if (IS("ldexp")) {
+        fpush(&g->cpu, ldexp(rdf64(g->cpu.esp + 4), (int32_t)arg(g, 2)));
+        return result(g, 0, 0);
+    }
+    if (IS("frexp") || IS("modf")) {
+        uint32_t output = arg(g, 2);
+        bool exponent = IS("frexp");
+        if (!output || !game_bytes(g, output, exponent ? 4 : 8))
+            return false;
+        double value = rdf64(g->cpu.esp + 4), integral;
+        int power;
+        if (exponent) {
+            fpush(&g->cpu, frexp(value, &power));
+            wr32(output, power);
+        } else {
+            fpush(&g->cpu, modf(value, &integral));
+            memcpy(guest_pointer(output), &integral, sizeof integral);
+        }
         return result(g, 0, 0);
     }
     if (IS("wcslen")) {

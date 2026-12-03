@@ -38,13 +38,17 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     g->gpu_requested = use_gpu;
     unsigned progress = 0;
     uint64_t sample_start = native_now_ns(), sample_render = 0, last_frame = sample_start;
-    uint64_t audio_ns = 0, presentation_ns = 0;
+    uint64_t audio_ns = 0, presentation_ns = 0, input_ns = 0;
     uint64_t frame_ns[30];
-    unsigned over_budget = 0;
+    unsigned over_budget = 0, sample_calls = 0;
     while (!limit || g->presents < limit) {
-        if (poll && !(progress % 256) && !poll(g, data)) {
-            g->stop = "stopped by user";
-            break;
+        if (poll && !(progress % 256)) {
+            uint64_t input_start = native_now_ns();
+            if (!poll(g, data)) {
+                g->stop = "stopped by user";
+                break;
+            }
+            input_ns += native_now_ns() - input_start;
         }
         unsigned before = g->presents;
         if (!game_step(g))
@@ -73,19 +77,26 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                 width = gpu_output_width(g);
                 height = gpu_output_height(g);
 #endif
+                uint64_t render = g->render_ns - sample_render, elapsed = now - sample_start;
+                uint64_t measured = render + audio_ns + presentation_ns + input_ns;
+                uint64_t guest = elapsed > measured ? elapsed - measured : 0;
                 fprintf(log, "Performance at Present #%u: %.1f ms/frame, %.1f ms CPU %s, %ux%u, "
                         "p95 %.1f ms, max %.1f ms, %u/30 above 33.3 ms, "
-                        "%.1f ms audio, %.1f ms present callback\n",
-                        g->presents, (now - sample_start) / 30000000.0,
-                        (g->render_ns - sample_render) / 30000000.0, g->gpu ? "render setup" : "raster",
+                        "%.1f ms audio, %.1f ms present callback, "
+                        "%.1f ms guest and runtime, %.1f ms input polling, %u imports/frame\n",
+                        g->presents, elapsed / 30000000.0,
+                        render / 30000000.0, g->gpu ? "render setup" : "raster",
                         width, height, frame_ns[28] / 1e6, frame_ns[29] / 1e6, over_budget,
-                        audio_ns / 30000000.0, presentation_ns / 30000000.0);
+                        audio_ns / 30000000.0, presentation_ns / 30000000.0,
+                        guest / 30000000.0, input_ns / 30000000.0, (g->calls - sample_calls) / 30);
                 fflush(log);
                 sample_start = now;
                 sample_render = g->render_ns;
+                sample_calls = g->calls;
                 over_budget = 0;
                 audio_ns = 0;
                 presentation_ns = 0;
+                input_ns = 0;
             }
         } else if (++progress >= 2000000) {
             g->stop = "no Present within the dispatch budget";
@@ -105,8 +116,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.14 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.14.log"
+#define BUILD_NAME "FreakOut Steam 0.1.15 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.15.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
