@@ -31,6 +31,7 @@ typedef struct {
     DkImage image;
     Surface *surface;
     unsigned width, height;
+    DkImageFormat format;
     bool rendered;
 } GpuDepth;
 
@@ -42,6 +43,7 @@ struct NativeGpu {
     DkMemBlock commands_memory, upload, readback, code, descriptors, color_memory, depth_memory;
     DkMemBlock output_memory[FRAME_COUNT];
     DkImage color, depth, output[FRAME_COUNT];
+    DkImageFormat main_depth_format;
     DkFence frame_fences[FRAME_COUNT];
     bool frame_pending[FRAME_COUNT];
     bool target_initialized;
@@ -106,6 +108,11 @@ static void bind_target(struct NativeGpu *gpu)
     gpu->target_dirty = false;
 }
 
+static DkImageFormat depth_format(const Surface *surface)
+{
+    return surface->format == D3D_DEPTH24_STENCIL8 ? DkImageFormat_Z24S8 : DkImageFormat_ZF32;
+}
+
 static void begin(struct NativeGpu *gpu)
 {
     dkCmdBufClear(gpu->commands);
@@ -119,7 +126,7 @@ static void begin(struct NativeGpu *gpu)
         const float black[] = {0, 0, 0, 1};
         dkCmdBufSetScissors(gpu->commands, 0, &full, 1);
         dkCmdBufClearColor(gpu->commands, 0, DkColorMask_RGBA, black);
-        dkCmdBufClearDepthStencil(gpu->commands, true, 1.f, 0, 0);
+        dkCmdBufClearDepthStencil(gpu->commands, true, 1.f, gpu->main_depth_format == DkImageFormat_Z24S8 ? 255 : 0, 0);
         gpu->target_initialized = true;
     }
     dkCmdBufSetScissors(gpu->commands, 0, &gpu->target_area, 1);
@@ -244,7 +251,8 @@ bool gpu_start(Game *game)
     gpu->descriptors = memory(gpu, sampler_offset() + SAMPLER_COUNT * sizeof(DkSamplerDescriptor), upload_flags);
     gpu->color_memory = image(gpu, &gpu->color, HD_WIDTH, HD_HEIGHT, DkImageFormat_RGBA8_Unorm,
                               DkImageFlags_UsageRender);
-    gpu->depth_memory = image(gpu, &gpu->depth, HD_WIDTH, HD_HEIGHT, DkImageFormat_ZF32,
+    gpu->main_depth_format = depth_format(&game->depth);
+    gpu->depth_memory = image(gpu, &gpu->depth, HD_WIDTH, HD_HEIGHT, gpu->main_depth_format,
                               DkImageFlags_UsageRender);
     if (!gpu->queue || !gpu->commands || !gpu->commands_memory || !gpu->upload ||
         !gpu->descriptors || !gpu->color_memory || !gpu->depth_memory || !init_programs(gpu))
@@ -310,21 +318,59 @@ void gpu_close(Game *game)
     game->gpu = NULL;
 }
 
-void gpu_clear(Game *game, unsigned flags, uint32_t color, float depth)
+static DkScissor scissor_region(const Game *game, const D3DRect *rect)
 {
-    DkCmdBuf commands = game->gpu->commands;
-    if (flags & 1) {
+    const struct NativeGpu *gpu = game->gpu;
+    const DkScissor *area = &gpu->target_area;
+    bool main = gpu->target_color == &gpu->color;
+    unsigned src_width = main ? game->back.width : area->width;
+    unsigned src_height = main ? game->back.height : area->height;
+    unsigned x0 = (unsigned)rect->left * area->width / src_width;
+    unsigned y0 = (unsigned)rect->top * area->height / src_height;
+    unsigned x1 = (unsigned)rect->right * area->width / src_width;
+    unsigned y1 = (unsigned)rect->bottom * area->height / src_height;
+    return (DkScissor){area->x + x0, area->y + y0, x1 - x0, y1 - y0};
+}
+
+void gpu_clear(Game *game, const D3DRect *rect, unsigned flags, uint32_t color, float depth, uint8_t stencil)
+{
+    struct NativeGpu *gpu = game->gpu;
+    DkCmdBuf commands = gpu->commands;
+    const DkScissor *area = &gpu->target_area;
+    const DkScissor scissor = scissor_region(game, rect);
+    if (!scissor.width || !scissor.height)
+        return;
+    bool partial = scissor.width != area->width || scissor.height != area->height;
+    if (partial)
+        dkCmdBufSetScissors(commands, 0, &scissor, 1);
+    if (flags & D3D_CLEAR_COLOR) {
         float rgba[] = {(color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f,
                         (color & 255) / 255.f, (color >> 24) / 255.f};
         dkCmdBufClearColor(commands, 0, DkColorMask_RGBA, rgba);
     }
-    if (flags & 2)
-        dkCmdBufClearDepthStencil(commands, true, depth, 0, 0);
+    if (flags & (D3D_CLEAR_DEPTH | D3D_CLEAR_STENCIL))
+        dkCmdBufClearDepthStencil(commands, flags & D3D_CLEAR_DEPTH, depth,
+                                  flags & D3D_CLEAR_STENCIL ? 255 : 0, stencil);
+    if (partial)
+        dkCmdBufSetScissors(commands, 0, area, 1);
+}
+
+static void store_depth(Surface *surface, float *depth, size_t index, uint32_t value)
+{
+    if (surface->format == D3D_DEPTH24_STENCIL8) {
+        // Maxwell stores Z24 in the high bits and S8 in the low bits.
+        depth[index] = (value >> 8) * (1.f / 16777215.f);
+        surface->stencil_samples[index] = value;
+    } else {
+        memcpy(depth + index, &value, sizeof value);
+    }
 }
 
 static bool read_frame(Game *game)
 {
     struct NativeGpu *gpu = game->gpu;
+    if (gpu->main_depth_format == DkImageFormat_Z24S8 && !render_stencil_allocate(&game->depth))
+        return false;
     unsigned bytes = gpu->scene_width * gpu->scene_height * 4;
     unsigned depth_offset = align_up(bytes, 256);
     gpu->readback = memory(gpu, depth_offset + bytes, upload_flags);
@@ -345,23 +391,24 @@ static bool read_frame(Game *game)
         return false;
     const uint8_t *data = dkMemBlockGetCpuAddr(gpu->readback);
     const uint32_t *colors = (const uint32_t *)data;
-    const float *depths = (const float *)(data + depth_offset);
-    unsigned step = game->raster_divisor, stride = game->back.width;
+    const uint32_t *depths = (const uint32_t *)(data + depth_offset);
+    unsigned step = game->raster_divisor ? game->raster_divisor : 1, stride = game->back.width;
     for (unsigned y = 0; y < game->frame_height; ++y) {
         unsigned src_y = (2 * y + 1) * gpu->scene_height / (2 * game->frame_height);
         for (unsigned x = 0; x < game->frame_width; ++x) {
             unsigned src_x = (2 * x + 1) * gpu->scene_width / (2 * game->frame_width);
             unsigned source = src_y * gpu->scene_width + src_x;
             game->pixels[y * game->frame_width + x] = colors[source];
-            game->depth_pixels[(y * stride + x) * step] = depths[source];
+            store_depth(&game->depth, game->depth_pixels, (y * stride + x) * step, depths[source]);
         }
     }
     return true;
 }
 
-static bool download(struct NativeGpu *gpu, const DkImage *image, unsigned width, unsigned height, void *destination)
+static bool download(struct NativeGpu *gpu, const DkImage *image, unsigned width, unsigned height,
+                     void *destination, Surface *packed_depth)
 {
-    if (!destination)
+    if (!destination || (packed_depth && !render_stencil_allocate(packed_depth)))
         return false;
     size_t bytes = (size_t)width * height * 4;
     DkMemBlock storage = memory(gpu, bytes, upload_flags);
@@ -375,8 +422,15 @@ static bool download(struct NativeGpu *gpu, const DkImage *image, unsigned width
     dkCmdBufCopyImageToBuffer(gpu->commands, &view, &rect, &buffer, 0);
     dkCmdBufBarrier(gpu->commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     bool copied = submit(gpu);
-    if (copied)
-        memcpy(destination, dkMemBlockGetCpuAddr(storage), bytes);
+    if (copied) {
+        const uint32_t *pixels = dkMemBlockGetCpuAddr(storage);
+        if (packed_depth) {
+            for (size_t i = 0; i < (size_t)width * height; ++i)
+                store_depth(packed_depth, destination, i, pixels[i]);
+        } else {
+            memcpy(destination, pixels, bytes);
+        }
+    }
     dkMemBlockDestroy(storage);
     return copied;
 }
@@ -450,12 +504,13 @@ bool gpu_fallback(Game *game, const char *reason)
     for (unsigned i = 0; copied && i < MAX_GPU_TEXTURES; ++i) {
         const GpuTexture *entry = &gpu->textures[i];
         if (entry->rendered)
-            copied = download(gpu, &entry->image, entry->width, entry->height, entry->surface->decoded);
+            copied = download(gpu, &entry->image, entry->width, entry->height, entry->surface->decoded, NULL);
     }
     for (unsigned i = 0; copied && i < COUNT(gpu->offscreen_depth); ++i) {
         const GpuDepth *entry = &gpu->offscreen_depth[i];
         if (entry->rendered)
-            copied = download(gpu, &entry->image, entry->width, entry->height, entry->surface->depth_samples);
+            copied = download(gpu, &entry->image, entry->width, entry->height, entry->surface->depth_samples,
+                              entry->format == DkImageFormat_Z24S8 ? entry->surface : NULL);
     }
     fprintf(game->log, "Live deko3d switched to CPU at Present #%u: %s\n", game->presents, reason);
     gpu_close(game);
@@ -584,7 +639,9 @@ static GpuDepth *depth_target(struct NativeGpu *gpu, Surface *surface)
     }
     if (!entry)
         return NULL;
-    if (entry->memory && (entry->width != surface->width || entry->height != surface->height)) {
+    DkImageFormat format = depth_format(surface);
+    if (entry->memory && (entry->format != format || entry->width != surface->width ||
+                          entry->height != surface->height)) {
         if (!submit(gpu))
             return NULL;
         dkMemBlockDestroy(entry->memory);
@@ -592,9 +649,10 @@ static GpuDepth *depth_target(struct NativeGpu *gpu, Surface *surface)
     }
     if (!entry->memory) {
         entry->memory = image(gpu, &entry->image, surface->width, surface->height,
-                              DkImageFormat_ZF32, DkImageFlags_UsageRender);
+                              format, DkImageFlags_UsageRender);
         if (!entry->memory)
             return NULL;
+        entry->format = format;
         entry->width = surface->width;
         entry->height = surface->height;
     }
@@ -608,7 +666,7 @@ bool gpu_set_target(Game *game, Surface *color, Surface *depth)
     bool primary = color == &game->back;
     if ((depth == &game->depth && !primary) || (depth && depth != &game->depth && primary))
         return false;
-    if (!primary && depth && (color->width != depth->width || color->height != depth->height))
+    if (!primary && depth && (color->width > depth->width || color->height > depth->height))
         return false;
     GpuTexture *color_entry = NULL;
     GpuDepth *depth_entry = NULL;
@@ -640,7 +698,7 @@ bool gpu_set_target(Game *game, Surface *color, Surface *depth)
         fprintf(game->log, "Live deko3d offscreen target: %ux%u\n", color->width, color->height);
     }
     if (depth_entry && !depth_entry->rendered) {
-        dkCmdBufClearDepthStencil(gpu->commands, true, 1.f, 0, 0);
+        dkCmdBufClearDepthStencil(gpu->commands, true, 1.f, depth_entry->format == DkImageFormat_Z24S8 ? 255 : 0, 0);
         depth_entry->rendered = true;
     }
     return true;
@@ -830,6 +888,24 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     depth.depthTestEnable = game->raster[7] != 0;
     depth.depthWriteEnable = depth.depthTestEnable && game->raster[14];
     depth.depthCompareOp = depth.depthTestEnable ? game->raster[23] : DkCompareOp_Always;
+    depth.stencilTestEnable = game->raster[D3D_STENCIL_ENABLE] != 0;
+    if (depth.stencilTestEnable) {
+        const uint32_t *state = game->raster;
+        bool two_sided = state[D3D_TWO_SIDED_STENCIL] != 0;
+        bool ccw_front = rasterizer.frontFace == DkFrontFace_CCW;
+        unsigned front = two_sided && ccw_front ? D3D_CCW_STENCIL_FAIL : D3D_STENCIL_FAIL;
+        unsigned back = two_sided && !ccw_front ? D3D_CCW_STENCIL_FAIL : D3D_STENCIL_FAIL;
+        depth.stencilFrontFailOp = state[front];
+        depth.stencilFrontDepthFailOp = state[front + 1];
+        depth.stencilFrontPassOp = state[front + 2];
+        depth.stencilFrontCompareOp = state[front + 3];
+        depth.stencilBackFailOp = state[back];
+        depth.stencilBackDepthFailOp = state[back + 1];
+        depth.stencilBackPassOp = state[back + 2];
+        depth.stencilBackCompareOp = state[back + 3];
+        dkCmdBufSetStencil(commands, DkFace_FrontAndBack, state[D3D_STENCIL_WRITE_MASK],
+                           state[D3D_STENCIL_REF], state[D3D_STENCIL_MASK]);
+    }
     dkCmdBufBindDepthStencilState(commands, &depth);
     DkColorState color;
     dkColorStateDefaults(&color);
@@ -862,12 +938,21 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     unsigned channels = gpu->target_alpha ? DkColorMask_RGBA : DkColorMask_RGB;
     dkColorWriteStateSetMask(&mask, 0, game->raster[D3D_COLOR_WRITE_ENABLE] & channels);
     dkCmdBufBindColorWriteState(commands, &mask);
+    bool scissored = game->raster[D3D_SCISSOR_TEST] != 0;
+    if (scissored) {
+        const DkScissor scissor = scissor_region(game, &game->scissor);
+        if (!scissor.width || !scissor.height)
+            return true;
+        dkCmdBufSetScissors(commands, 0, &scissor, 1);
+    }
     if (index_bytes) {
         dkCmdBufBindIdxBuffer(commands, DkIdxFormat_Uint16, address + index_offset);
         dkCmdBufDrawIndexed(commands, geometry->primitive, geometry->index_count, 1, 0, 0, 0);
     } else {
         dkCmdBufDraw(commands, geometry->primitive, geometry->count, 1, 0, 0);
     }
+    if (scissored)
+        dkCmdBufSetScissors(commands, 0, &gpu->target_area, 1);
     if (native_vertex) {
         ++gpu->vertex_shader_draws;
 #ifdef FO_STEAM_GPU_TEST

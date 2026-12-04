@@ -73,7 +73,8 @@ typedef struct {
     Surface *surface, *depth_surface;
     uint32_t *color;
     float *depth;
-    unsigned width, height, depth_width, depth_clear_width, depth_clear_height, sample_step;
+    uint8_t *stencil;
+    unsigned width, height, depth_width, sample_step;
     bool alpha;
 } DrawTarget;
 
@@ -101,7 +102,14 @@ bool render_allocate(Game *g)
     return true;
 }
 
-static bool draw_target(Game *g, DrawTarget *target, bool need_depth)
+bool render_stencil_allocate(Surface *surface)
+{
+    if (!surface->stencil_samples)
+        surface->stencil_samples = calloc((size_t)surface->width * surface->height, 1);
+    return surface->stencil_samples != NULL;
+}
+
+static bool draw_target(Game *g, DrawTarget *target, bool need_depth, bool need_stencil)
 {
     Surface *color = d3d_surface_lookup(g, g->color_target, NULL);
     if (!color || (color->format != 21 && color->format != 22))
@@ -123,15 +131,16 @@ static bool draw_target(Game *g, DrawTarget *target, bool need_depth)
             return false;
         target->color = color->decoded;
     }
-    if (!need_depth)
+    if (!need_depth && !need_stencil)
         return true;
     Surface *depth = d3d_surface_lookup(g, g->depth_target, NULL);
     if (!depth || depth->width < color->width || depth->height < color->height)
         return false;
     target->depth_surface = depth;
     target->depth_width = depth->width;
-    target->depth_clear_width = color->width;
-    target->depth_clear_height = color->height;
+    if (need_stencil && (!d3d_stencil_mask(depth) || !render_stencil_allocate(depth)))
+        return false;
+    target->stencil = need_stencil ? depth->stencil_samples : NULL;
     if (depth == &g->depth) {
         if (!render_allocate(g))
             return false;
@@ -150,36 +159,103 @@ static bool draw_target(Game *g, DrawTarget *target, bool need_depth)
     return true;
 }
 
-bool render_clear(Game *g, unsigned flags, uint32_t color, float depth)
+static D3DRect intersect(D3DRect a, D3DRect b)
 {
+    return (D3DRect){
+        a.left > b.left ? a.left : b.left,
+        a.top > b.top ? a.top : b.top,
+        a.right < b.right ? a.right : b.right,
+        a.bottom < b.bottom ? a.bottom : b.bottom,
+    };
+}
+
+static void clear_cpu(const DrawTarget *target, const D3DRect *rect, unsigned flags,
+                      uint32_t color, float depth, uint8_t stencil)
+{
+    if (flags & D3D_CLEAR_COLOR) {
+        unsigned step = target->sample_step;
+        unsigned x0 = (rect->left + step - 1) / step, x1 = (rect->right + step - 1) / step;
+        unsigned y0 = (rect->top + step - 1) / step, y1 = (rect->bottom + step - 1) / step;
+        for (unsigned y = y0; y < y1; ++y)
+            for (unsigned x = x0; x < x1; ++x)
+                target->color[y * target->width + x] = color;
+    }
+    if (flags & D3D_CLEAR_DEPTH)
+        for (int32_t y = rect->top; y < rect->bottom; ++y)
+            for (int32_t x = rect->left; x < rect->right; ++x)
+                target->depth[y * target->depth_width + x] = depth;
+    if (flags & D3D_CLEAR_STENCIL)
+        for (int32_t y = rect->top; y < rect->bottom; ++y)
+            memset(target->stencil + y * target->depth_width + rect->left, stencil, rect->right - rect->left);
+}
+
+bool render_clear(Game *g, unsigned flags, uint32_t color, float depth, uint32_t stencil,
+                  const uint8_t *rects, unsigned count)
+{
+    if (!flags)
+        return true;
     DrawTarget target;
-    if (!draw_target(g, &target, flags & 2))
+    if (!draw_target(g, &target, flags & D3D_CLEAR_DEPTH, flags & D3D_CLEAR_STENCIL))
         return false;
+
+    const uint32_t *vp = g->viewport;
+    unsigned left = vp[0] < target.surface->width ? vp[0] : target.surface->width;
+    unsigned top = vp[1] < target.surface->height ? vp[1] : target.surface->height;
+    unsigned width = target.surface->width - left;
+    unsigned height = target.surface->height - top;
+    D3DRect viewport = {left, top, left + (vp[2] < width ? vp[2] : width),
+                                          top + (vp[3] < height ? vp[3] : height)};
+    if (g->raster[D3D_SCISSOR_TEST])
+        viewport = intersect(viewport, g->scissor);
+    if (!target.alpha)
+        color |= 0xff000000u;
+    if (target.stencil)
+        stencil &= d3d_stencil_mask(target.depth_surface);
+    uint32_t cpu_color = rgba((color >> 16) & 255, (color >> 8) & 255, color & 255, color >> 24);
 #ifdef __SWITCH__
     bool main_target = target.surface == &g->back && (!target.depth_surface || target.depth_surface == &g->depth);
     if (g->gpu_requested && !g->gpu && main_target && !gpu_start(g)) {
         g->gpu_requested = false;
         fputs("Live deko3d initialization failed, using CPU renderer\n", g->log);
     }
-    if (g->gpu && !(flags & 4) && gpu_set_target(g, target.surface, target.depth_surface)) {
-        gpu_clear(g, flags, target.alpha ? color : color | 0xff000000u, depth);
-        return true;
-    }
-    if (g->gpu && !gpu_fallback(g, "unsupported render-target clear"))
+    if (g->gpu && ((target.stencil && target.depth_surface->format != D3D_DEPTH24_STENCIL8) ||
+                   !gpu_set_target(g, target.surface, target.depth_surface)) &&
+        !gpu_fallback(g, "unsupported render-target clear"))
         return false;
 #endif
-    size_t count = (size_t)target.width * target.height;
-    if (flags & 1) {
-        uint32_t value = rgba((color >> 16) & 255, (color >> 8) & 255, color & 255, target.alpha ? color >> 24 : 255);
-        for (size_t i = 0; i < count; ++i)
-            target.color[i] = value;
-        if (target.surface != &g->back)
-            target.surface->gpu_generation = ++g->texture_generation;
+
+    bool has_color_write = false;
+    for (unsigned i = 0; i < (count ? count : 1); ++i) {
+        D3DRect rect = viewport;
+        if (count) {
+            D3DRect requested;
+            memcpy(&requested, rects + (size_t)i * sizeof requested, sizeof requested);
+            rect = intersect(viewport, requested);
+        }
+        if (rect.left >= rect.right || rect.top >= rect.bottom)
+            continue;
+        unsigned features = (count > 1 ? 1u : 0u) | (flags & D3D_CLEAR_STENCIL);
+        if (rect.left || rect.top || rect.right != (int32_t)target.surface->width ||
+            rect.bottom != (int32_t)target.surface->height)
+            features |= 2;
+        if (features & ~g->clear_features) {
+            g->clear_features |= features;
+            fprintf(g->log, "DX9 Clear at Present #%u from %08x: count=%u flags=%x region=%d,%d-%d,%d target=%ux%u\n",
+                    g->presents, rd32(g->cpu.esp), count, flags, rect.left, rect.top, rect.right, rect.bottom,
+                    target.surface->width, target.surface->height);
+            fflush(g->log);
+        }
+#ifdef __SWITCH__
+        if (g->gpu) {
+            gpu_clear(g, &rect, flags, color, depth, stencil);
+            continue;
+        }
+#endif
+        clear_cpu(&target, &rect, flags, cpu_color, depth, stencil);
+        has_color_write |= (flags & D3D_CLEAR_COLOR) != 0;
     }
-    if (flags & 2)
-        for (unsigned y = 0; y < target.depth_clear_height; ++y)
-            for (unsigned x = 0; x < target.depth_clear_width; ++x)
-                target.depth[y * target.depth_width + x] = depth;
+    if (has_color_write && target.surface != &g->back)
+        target.surface->gpu_generation = ++g->texture_generation;
     return true;
 }
 
@@ -658,12 +734,33 @@ static bool depth_pass(unsigned function, float incoming, float stored)
     }
 }
 
+static unsigned stencil_op(unsigned operation, unsigned old, unsigned reference, unsigned bits)
+{
+    switch (operation) {
+    case 2: return 0;
+    case 3: return reference;
+    case 4: return old < bits ? old + 1 : bits;
+    case 5: return old ? old - 1 : 0;
+    case 6: return old ^ bits;
+    case 7: return (old + 1) & bits;
+    case 8: return (old - 1) & bits;
+    default: return old;
+    }
+}
+
 static void triangle(Game *g, const DrawTarget *target, const Surface *t, ShaderDraw *shader, Vertex a, Vertex b, Vertex c)
 {
     float bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y;
     float area = bx * cy - by * cx;
     if (!isfinite(area) || area == 0 || (g->raster[22] == 2 && area > 0) || (g->raster[22] == 3 && area < 0))
         return;
+    bool depth_enabled = g->raster[7] && target->depth;
+    unsigned stencil_bits = target->stencil ? d3d_stencil_mask(target->depth_surface) : 0;
+    unsigned stencil_ref = g->raster[D3D_STENCIL_REF] & stencil_bits;
+    unsigned stencil_read = g->raster[D3D_STENCIL_MASK] & stencil_bits;
+    unsigned stencil_write = g->raster[D3D_STENCIL_WRITE_MASK] & stencil_bits;
+    unsigned stencil_state = g->raster[D3D_TWO_SIDED_STENCIL] && area < 0 ?
+                             D3D_CCW_STENCIL_FAIL : D3D_STENCIL_FAIL;
     uint32_t color_mask = 0;
     for (unsigned channel = 0; channel < 4; ++channel)
         if (g->raster[D3D_COLOR_WRITE_ENABLE] & (1u << channel))
@@ -673,6 +770,17 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
     int x1 = fmaxf(0, fminf(target->width, ceilf(fmaxf(a.x, fmaxf(b.x, c.x)))));
     int y0 = fmaxf(0, fminf(target->height, floorf(fminf(a.y, fminf(b.y, c.y)))));
     int y1 = fmaxf(0, fminf(target->height, ceilf(fmaxf(a.y, fmaxf(b.y, c.y)))));
+    if (g->raster[D3D_SCISSOR_TEST]) {
+        unsigned step = target->sample_step;
+        D3DRect bounds = {x0, y0, x1, y1};
+        D3DRect scissor = {(g->scissor.left + step - 1) / step, (g->scissor.top + step - 1) / step,
+                           (g->scissor.right + step - 1) / step, (g->scissor.bottom + step - 1) / step};
+        bounds = intersect(bounds, scissor);
+        x0 = bounds.left;
+        y0 = bounds.top;
+        x1 = bounds.right;
+        y1 = bounds.bottom;
+    }
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
             float dx = x + 0.5f - a.x, dy = y + 0.5f - a.y;
@@ -683,7 +791,10 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
             float z = a.z * wa + b.z * wb + c.z * wc;
             unsigned pixel = y * target->width + x;
             unsigned depth_index = (y * target->depth_width + x) * target->sample_step;
-            if (z < 0 || z > 1.000001f || (target->depth && !depth_pass(g->raster[23], z, target->depth[depth_index])))
+            if (z < 0 || z > 1.000001f)
+                continue;
+            bool z_pass = !depth_enabled || depth_pass(g->raster[23], z, target->depth[depth_index]);
+            if (!z_pass && !stencil_bits)
                 continue;
             wa *= a.inv_w;
             wb *= b.inv_w;
@@ -714,6 +825,17 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
                     (equality == 7 && alpha < reference))
                     continue;
             }
+            if (stencil_bits) {
+                uint8_t *stencil_pixel = target->stencil + depth_index;
+                unsigned before = *stencil_pixel;
+                bool stencil_pass = depth_pass(g->raster[stencil_state + 3], stencil_ref & stencil_read,
+                                               before & stencil_read);
+                unsigned op = g->raster[stencil_state + (stencil_pass ? (z_pass ? 2 : 1) : 0)];
+                unsigned after = stencil_op(op, before, stencil_ref, stencil_bits);
+                *stencil_pixel = (before & ~stencil_write) | (after & stencil_write);
+                if (!stencil_pass || !z_pass)
+                    continue;
+            }
             if (g->raster[27])
                 value = blend(g, value, target->color[pixel]);
             if (color_mask) {
@@ -722,7 +844,7 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
             }
             if (shader)
                 ++shader->fragments;
-            if (target->depth && g->raster[14])
+            if (depth_enabled && g->raster[14])
                 target->depth[depth_index] = z;
         }
     }
@@ -761,7 +883,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
     if (end > vb->bytes || (ib && ((uint64_t)first + index_count) * index_size > ib->bytes))
         return false;
     DrawTarget target;
-    if (!draw_target(g, &target, g->raster[7]))
+    if (!draw_target(g, &target, g->raster[7], g->raster[D3D_STENCIL_ENABLE]))
         return false;
     ShaderDraw shaders = {0};
     Surface *texture = programmable ? NULL : texture_at(g, 0);
@@ -787,7 +909,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
 
     bool valid = true;
 #ifdef __SWITCH__
-    if (g->gpu && (g->raster[52] || !gpu_set_target(g, target.surface, target.depth_surface)))
+    if (g->gpu && ((target.stencil && target.depth_surface->format != D3D_DEPTH24_STENCIL8) ||
+                   !gpu_set_target(g, target.surface, target.depth_surface)))
         valid = gpu_fallback(g, "unsupported draw target or stencil state");
     if (valid && g->gpu && g->gpu_vertex_programs && programmable && g->vertex_shader && g->pixel_shader) {
         const GpuGeometry geometry = {

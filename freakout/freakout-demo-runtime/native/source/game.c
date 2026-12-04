@@ -549,13 +549,16 @@ void game_close(Game *game)
         for (unsigned j = 0; j < game->textures[i].levels; ++j) {
             free(game->textures[i].mip[j].decoded);
             free(game->textures[i].mip[j].depth_samples);
+            free(game->textures[i].mip[j].stencil_samples);
         }
     for (unsigned i = 0; i < MAX_SURFACES; ++i) {
         free(game->surfaces[i].image.decoded);
         free(game->surfaces[i].image.depth_samples);
+        free(game->surfaces[i].image.stencil_samples);
     }
     free(game->pixels);
     free(game->depth_pixels);
+    free(game->depth.stencil_samples);
     free(game->low);
     free(game->runtime);
 }

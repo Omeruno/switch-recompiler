@@ -21,6 +21,13 @@ static void caps(uint32_t address, uint32_t adapter, uint32_t type)
     memcpy(guest_pointer(address), data, sizeof data);
 }
 
+static void reset_viewport(Game *g, const Surface *surface)
+{
+    const uint32_t viewport[6] = {0, 0, surface->width, surface->height, 0, 0x3f800000u};
+    memcpy(g->viewport, viewport, sizeof viewport);
+    g->scissor = (D3DRect){0, 0, surface->width, surface->height};
+}
+
 static bool root(Game *g, const char *name)
 {
     if (arg(g, 0) != g->d3d)
@@ -85,11 +92,15 @@ static bool root(Game *g, const char *name)
         g->raster[22] = 3;
         g->raster[23] = 4;
         g->raster[25] = 8;
+        g->raster[D3D_STENCIL_FAIL] = g->raster[D3D_STENCIL_ZFAIL] = g->raster[D3D_STENCIL_PASS] = 1;
+        g->raster[D3D_STENCIL_FUNC] = 8;
+        g->raster[D3D_CCW_STENCIL_FAIL] = g->raster[D3D_CCW_STENCIL_ZFAIL] = g->raster[D3D_CCW_STENCIL_PASS] = 1;
+        g->raster[D3D_CCW_STENCIL_FUNC] = 8;
+        g->raster[D3D_STENCIL_MASK] = g->raster[D3D_STENCIL_WRITE_MASK] = UINT32_MAX;
         g->raster[D3D_BLEND_OP] = g->raster[D3D_BLEND_OP_ALPHA] = 1;
         g->raster[D3D_BLEND_FACTOR] = UINT32_MAX;
         g->raster[D3D_COLOR_WRITE_ENABLE] = 15;
-        const uint32_t viewport[6] = {0, 0, p[0], p[1], 0, 0x3f800000u};
-        memcpy(g->viewport, viewport, sizeof viewport);
+        reset_viewport(g, &g->back);
         ++g->back.refs;
         if (g->depth_buffer)
             ++g->depth.refs;
@@ -142,6 +153,7 @@ uint32_t d3d_texture_release(Game *g, Texture *t)
 #endif
             free(t->mip[level].decoded);
             free(t->mip[level].depth_samples);
+            free(t->mip[level].stencil_samples);
             release(g, t->mip[level].data);
             release(g, t->surfaces[level]);
         }
@@ -165,6 +177,7 @@ static uint32_t release_surface(Game *g, uint32_t handle, Surface *surface, Text
 #endif
                 free(surface->decoded);
                 free(surface->depth_samples);
+                free(surface->stencil_samples);
                 release(g, surface->data);
                 release(g, handle);
                 g->surfaces[i].handle = 0;
@@ -174,6 +187,17 @@ static uint32_t release_surface(Game *g, uint32_t handle, Surface *surface, Text
         }
     }
     return refs;
+}
+
+unsigned d3d_stencil_mask(const Surface *surface)
+{
+    switch (surface->format) {
+    case 73: return 1;    // D15S1
+    case 79: return 15;   // D24X4S4
+    case D3D_DEPTH24_STENCIL8:
+    case 83: return 255;  // D24FS8
+    default: return 0;
+    }
 }
 
 static bool create_surface(Game *g, bool depth)
@@ -215,10 +239,8 @@ static bool set_target(Game *g, uint32_t handle, bool depth)
     if (previous)
         release_surface(g, *binding, previous, old_owner);
     *binding = handle;
-    if (!depth) {
-        const uint32_t viewport[6] = {0, 0, next->width, next->height, 0, 0x3f800000u};
-        memcpy(g->viewport, viewport, sizeof viewport);
-    }
+    if (!depth)
+        reset_viewport(g, next);
     return result(g, S_OK, pop);
 }
 
@@ -604,7 +626,7 @@ static bool device(Game *g, const char *name)
                     a, indexed ? arg(g, 4) : 0, arg(g, indexed ? 6 : 3), g->fvf, g->stride,
                     g->texture_slots[0], g->vertex_shader, g->pixel_shader,
                     g->raster[7], g->raster[23], g->raster[27], g->raster[19], g->raster[20],
-                    g->raster[D3D_COLOR_WRITE_ENABLE], g->raster[52]);
+                    g->raster[D3D_COLOR_WRITE_ENABLE], g->raster[D3D_STENCIL_ENABLE]);
             return false;
         }
         ++g->draws;
@@ -614,6 +636,9 @@ static bool device(Game *g, const char *name)
     if (IS("CreateTexture"))
         return create_texture(g, a, b);
     if (IS("SetRenderState") && a < 256) {
+        if (((a >= D3D_STENCIL_FAIL && a <= D3D_STENCIL_FUNC) ||
+             (a >= D3D_CCW_STENCIL_FAIL && a <= D3D_CCW_STENCIL_FUNC)) && (b < 1 || b > 8))
+            return result(g, INVALID_CALL, 12);
         g->raster[a] = b;
         return result(g, S_OK, 12);
     }
@@ -633,21 +658,65 @@ static bool device(Game *g, const char *name)
         memcpy(g->viewport, guest_pointer(a), sizeof g->viewport);
         return result(g, S_OK, 8);
     }
-    if (IS("Clear") && a <= 1) {
-        Surface *target = d3d_surface_lookup(g, g->color_target, NULL);
-        if (a) {
-            uint32_t *rect = (uint32_t *)guest_pointer(b);
-            if (!target || rect[0] || rect[1] || rect[2] != target->width || rect[3] != target->height)
-                return false;
+    if (IS("GetViewport")) {
+        uint8_t *out = a ? game_bytes(g, a, sizeof g->viewport) : NULL;
+        if (!out)
+            return result(g, INVALID_CALL, 8);
+        memcpy(out, g->viewport, sizeof g->viewport);
+        return result(g, S_OK, 8);
+    }
+    if (IS("SetScissorRect") || IS("GetScissorRect")) {
+        uint8_t *rectangle = a ? game_bytes(g, a, sizeof(D3DRect)) : NULL;
+        if (!rectangle)
+            return result(g, INVALID_CALL, 8);
+        if (IS("GetScissorRect")) {
+            memcpy(rectangle, &g->scissor, sizeof g->scissor);
+        } else {
+            const Surface *target = d3d_surface_lookup(g, g->color_target, NULL);
+            D3DRect rect;
+            memcpy(&rect, rectangle, sizeof rect);
+            if (!target || rect.left < 0 || rect.top < 0 || rect.right < rect.left ||
+                rect.bottom < rect.top || rect.right > (int32_t)target->width || rect.bottom > (int32_t)target->height)
+                return result(g, INVALID_CALL, 8);
+            g->scissor = rect;
         }
-        if (arg(g, 3) & 1)
-            g->clear = arg(g, 4);
+        return result(g, S_OK, 8);
+    }
+    if (IS("Clear")) {
+        unsigned flags = arg(g, 3);
+        uint32_t color = arg(g, 4), stencil = arg(g, 6);
+        float depth = rdf32(g->cpu.esp + 24);
+        const uint8_t *rects = b && a <= LOW_SIZE / sizeof(D3DRect) ?
+                               game_bytes(g, b, (size_t)a * sizeof(D3DRect)) : NULL;
+        Surface *depth_surface = d3d_surface_lookup(g, g->depth_target, NULL);
+        const char *rejected = NULL;
+        if ((!a && b) || (a && !rects) || (flags & ~7u))
+            rejected = "invalid rectangles or flags";
+        else if ((flags & (D3D_CLEAR_DEPTH | D3D_CLEAR_STENCIL)) && !depth_surface)
+            rejected = "depth-stencil surface is unbound";
+        else if ((flags & D3D_CLEAR_DEPTH) && !(depth >= 0.f && depth <= 1.f))
+            rejected = "depth outside [0,1]";
+        else if ((flags & D3D_CLEAR_STENCIL) && !d3d_stencil_mask(depth_surface))
+            rejected = "bound depth format has no stencil";
+        if (rejected) {
+            fprintf(g->log, "DX9 Clear at Present #%u from %08x rejected: %s (count=%u flags=%x)\n",
+                    g->presents, rd32(g->cpu.esp), rejected, a, flags);
+            return result(g, INVALID_CALL, 28);
+        }
+
         uint64_t start = native_now_ns();
-        bool cleared = render_clear(g, arg(g, 3), g->clear, rdf32(g->cpu.esp + 24));
+        bool cleared = render_clear(g, flags, color, depth, stencil, rects, a);
         g->render_ns += native_now_ns() - start;
-        if (!cleared)
+        if (!cleared) {
+            fprintf(g->log, "DX9 Clear at Present #%u from %08x failed: count=%u flags=%x color=%08x depth=%08x format=%u\n",
+                    g->presents, rd32(g->cpu.esp), a, flags, g->color_target, g->depth_target,
+                    depth_surface ? depth_surface->format : 0);
+            g->stop = "DX9 could not clear the active surface";
             return false;
-        g->clears++;
+        }
+        if (flags & D3D_CLEAR_COLOR)
+            g->clear = color;
+        ++g->clears;
         return result(g, S_OK, 28);
     }
     if (IS("Present") && !a && !b && !arg(g, 3) && !arg(g, 4)) {

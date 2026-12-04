@@ -35,6 +35,7 @@ typedef struct {
     bool locked;
     uint32_t *decoded;
     float *depth_samples;
+    uint8_t *stencil_samples;
     uint32_t gpu_generation;
 } Surface;
 typedef struct {
@@ -62,7 +63,15 @@ typedef struct {
     int source_index;
     uint8_t digest[32];
 } Program;
+typedef struct { int32_t left, top, right, bottom; } D3DRect;
 enum {
+    D3D_CLEAR_COLOR = 1, D3D_CLEAR_DEPTH = 2, D3D_CLEAR_STENCIL = 4,
+    D3D_STENCIL_ENABLE = 52, D3D_STENCIL_FAIL = 53, D3D_STENCIL_ZFAIL = 54,
+    D3D_STENCIL_PASS = 55, D3D_STENCIL_FUNC = 56, D3D_STENCIL_REF = 57,
+    D3D_STENCIL_MASK = 58, D3D_STENCIL_WRITE_MASK = 59,
+    D3D_SCISSOR_TEST = 174, D3D_TWO_SIDED_STENCIL = 185, D3D_CCW_STENCIL_FAIL = 186, D3D_CCW_STENCIL_ZFAIL = 187,
+    D3D_CCW_STENCIL_PASS = 188, D3D_CCW_STENCIL_FUNC = 189,
+    D3D_DEPTH24_STENCIL8 = 75,
     D3D_COLOR_WRITE_ENABLE = 168, D3D_BLEND_OP = 171, D3D_BLEND_FACTOR = 193,
     D3D_SEPARATE_ALPHA_BLEND = 206, D3D_SRC_BLEND_ALPHA = 207,
     D3D_DST_BLEND_ALPHA = 208, D3D_BLEND_OP_ALPHA = 209,
@@ -76,7 +85,7 @@ typedef struct {
     const char *stop;
     uint32_t recent[8];
     unsigned recent_count;
-    unsigned calls, presents, clears, draws, frame_draws, presented_draws, program_draws;
+    unsigned calls, presents, clears, clear_features, draws, frame_draws, presented_draws, program_draws;
     uint64_t render_ns;
     struct RenderScratch *render_scratch;
     unsigned frame_width, frame_height, raster_divisor;
@@ -143,6 +152,7 @@ typedef struct {
     unsigned deformed_frame, deformed_count, software_skin_draw;
     uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
+    D3DRect scissor;
     uint32_t clear, raster[256], samplers[16][16], stages[8][64], transforms[257][16], viewport[6];
     uint32_t stream, stream_offset, stride, indices, fvf, texture_slots[16];
     uint32_t material[17];
@@ -189,7 +199,10 @@ bool switch_thread(Game *g);
 uint32_t thread_crt(Game *g);
 bool thread_dispatch(Game *g, const Import *call);
 bool render_allocate(Game *g);
-bool render_clear(Game *g, unsigned flags, uint32_t color, float depth);
+bool render_clear(Game *g, unsigned flags, uint32_t color, float depth, uint32_t stencil,
+                  const uint8_t *rects, unsigned count);
+unsigned d3d_stencil_mask(const Surface *surface);
+bool render_stencil_allocate(Surface *surface);
 Surface *d3d_surface_lookup(Game *g, uint32_t handle, Texture **owner);
 uint32_t surface_pitch(const Surface *s);
 uint32_t surface_bytes(const Surface *s);
