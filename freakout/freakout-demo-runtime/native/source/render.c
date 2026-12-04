@@ -916,6 +916,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         const GpuGeometry geometry = {
             .vertices = vertices, .indices = indices, .count = count, .stride = g->stride,
             .index_count = index_count, .index_size = index_size, .primitive = type, .minimum = minimum,
+            .vertex_revision = vb->locked ? 0 : vb->revision,
+            .index_revision = ib && !ib->locked ? ib->revision : 0,
             .attributes = shaders.attributes, .vertex_constants = shaders.vertex.constants,
             .software_skin = shaders.software_skin,
         };

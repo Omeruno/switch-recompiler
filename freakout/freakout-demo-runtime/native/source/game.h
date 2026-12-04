@@ -15,7 +15,7 @@ enum {
     CRT_IOB = BSS + 0x900, CRT_FILE_SIZE = 32,
     HEAP_START = 0x01000000, RESOURCE_HEAP_START = 0x07000000, MAX_IMPORTS = 4096, MAX_SPANS = 131072,
     MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, LOCK_CACHE_SIZE = 64, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, MAX_MIPS = 13,
-    MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, MAX_WAIT = 64, MAX_PROGRAMS = 256, MAX_SURFACES = 32,
+    MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, BUFFER_CACHE_SIZE = 1024, MAX_WAIT = 64, MAX_PROGRAMS = 256, MAX_SURFACES = 32,
 };
 
 typedef struct { const char *dll, *name; } Import;
@@ -56,6 +56,7 @@ typedef struct {
 
 typedef struct {
     uint32_t handle, refs, bytes, data, usage, format, pool, kind, lock_start, lock_size;
+    uint64_t revision;
     bool locked;
 } Buffer;
 typedef struct {
@@ -146,6 +147,8 @@ typedef struct {
     struct { uint32_t handle; Surface image; } surfaces[MAX_SURFACES];
     Texture textures[MAX_TEXTURES];
     Buffer buffers[MAX_BUFFERS];
+    uint16_t buffer_cache[BUFFER_CACHE_SIZE];
+    uint64_t buffer_revision;
     Program programs[MAX_PROGRAMS];
     uint32_t declaration, vertex_shader, pixel_shader;
     uint32_t vertex_constants[256][4], pixel_constants[32][4];

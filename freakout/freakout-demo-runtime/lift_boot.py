@@ -438,6 +438,18 @@ def add_steam_animation_blocks(lifter, read_va, sizes):
                                [(selector + 7, table)], {selector: targets})
 
 
+GUEST_POINTER_HEADER = """extern uint8_t *fo_guest_low;
+uint8_t *guest_pointer_high(uint32_t address);
+
+static inline __attribute__((always_inline)) uint8_t *guest_pointer(uint32_t address)
+{
+    if (__builtin_expect(address < FO_GUEST_MEMORY, 1))
+        return fo_guest_low + address;
+    return guest_pointer_high(address);
+}
+"""
+
+
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY,
          static_coverage=False):
     sys.path.insert(0, str(upstream / "tools/lift"))
@@ -530,8 +542,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
 #define FO_SKIN_DEFORM 0x{skin_deform:08x}u
 #define FO_SKIN_MATRICES 0x{skin_matrices:08x}u
 #define FO_SKIN_VTABLE 0x{skin_vtable:08x}u
-uint8_t *guest_pointer(uint32_t address);
-""" + runtime)
+""" + GUEST_POINTER_HEADER + runtime)
     entries = "\n".join(f"    {{ 0x{address:08x}u, L_{address:08X} }},"
                         for address, _ in sorted(routines))
     game_addresses = [address for address, _ in routines if address < RUNTIME_BASE]
@@ -605,15 +616,13 @@ _Static_assert(offsetof(CPU, st) == 64 && offsetof(CPU, fpu_top) == 128, "CPU x8
 _Static_assert(sizeof(CPU) <= 0x1000, "CPU state exceeds its guest page");
 """ + own_main + """
 
-static uint8_t *low_mem;
+uint8_t *fo_guest_low;
 static uint8_t *runtime_mem;
 """ + winmain_state + """
 uint32_t g_image_delta;
 
-uint8_t *guest_pointer(uint32_t address)
+uint8_t *guest_pointer_high(uint32_t address)
 {
-    if (address < FO_GUEST_MEMORY)
-        return low_mem + address;
     if (address >= 0x7C340000u && address < 0x7C420000u)
         return runtime_mem + (address - 0x7C340000u);
     __builtin_trap();
@@ -655,7 +664,7 @@ uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c)
 {
     if (!lookup_ready)
         init_lookup();
-    low_mem = guest;
+    fo_guest_low = guest;
     runtime_mem = runtime;
     for (unsigned count = 0; count < 2048; count++) {
 """ + boundary + """

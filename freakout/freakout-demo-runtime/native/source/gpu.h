@@ -18,6 +18,7 @@ typedef struct {
 
 typedef struct {
     const void *vertices, *indices;
+    uint64_t vertex_revision, index_revision;
     unsigned count, stride, index_count, index_size, primitive, minimum;
     const VertexAttribute *attributes;
     const ShaderVec *vertex_constants;
