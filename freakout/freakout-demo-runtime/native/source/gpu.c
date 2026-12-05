@@ -367,7 +367,7 @@ void gpu_close(Game *game)
         if (gpu->output_memory[i])
             dkMemBlockDestroy(gpu->output_memory[i]);
     const DkMemBlock blocks[] = {gpu->commands_memory, gpu->upload, gpu->readback, gpu->code,
-                                 gpu->descriptors, gpu->color_memory, gpu->depth_memory};
+                                 gpu->descriptors, gpu->color_memory, gpu->depth_memory, gpu->timers};
     for (unsigned i = 0; i < COUNT(blocks); ++i)
         if (blocks[i])
             dkMemBlockDestroy(blocks[i]);

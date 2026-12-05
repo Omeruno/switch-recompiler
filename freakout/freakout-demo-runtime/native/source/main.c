@@ -38,6 +38,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     g->gpu_requested = use_gpu;
     unsigned progress = 0;
     uint64_t sample_start = native_now_ns(), sample_render = 0, last_frame = sample_start;
+    g->guest_clock_start_ns = sample_start;
+    fprintf(log, "Win32 elapsed time: %s\n", g->realtime_guest_clock ? "monotonic clock" : "fixed per Present");
     uint64_t audio_ns = 0, presentation_ns = 0, input_ns = 0;
     uint64_t frame_ns[30];
     unsigned over_budget = 0, sample_calls = 0;
@@ -116,8 +118,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.19 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.19.log"
+#define BUILD_NAME "FreakOut Steam 0.1.20 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.20.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -235,6 +237,7 @@ int main(void)
         game->controller_enabled = FO_STEAM_EDITION && !(launch_buttons & HidNpadButton_R);
 #ifdef FO_STEAM_GPU_TEST
         game->gpu_vertex_programs = !(launch_buttons & HidNpadButton_ZL);
+        game->realtime_guest_clock = !(launch_buttons & HidNpadButton_ZR);
 #else
         game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
 #endif
@@ -384,6 +387,8 @@ int main(int argc, char **argv)
         return 1;
     const char *direct_input = getenv("FREAKOUT_DIRECTINPUT");
     game->controller_enabled = FO_STEAM_EDITION && (!direct_input || !strcmp(direct_input, "1"));
+    const char *realtime = getenv("FREAKOUT_REALTIME");
+    game->realtime_guest_clock = realtime && !strcmp(realtime, "1");
     Script script = {.fp = argc >= 5 ? fopen(argv[4], "r") : NULL};
     if (argc >= 5 && !script.fp) {
         free(game);

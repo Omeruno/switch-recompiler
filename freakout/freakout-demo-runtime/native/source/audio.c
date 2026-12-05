@@ -52,7 +52,7 @@ static void dispose(Game *g, AudioBank *bank)
             *voice = (struct AudioVoice){0};
     }
     g->audio_dirty = true;
-    release(g, bank->handle);
+    guest_release(g, bank->handle);
     audio_file_release(bank->file);
     free(bank);
 }
@@ -160,7 +160,7 @@ static uint32_t bank_open(Game *g, uint32_t path, uint32_t mode, bool stream)
         goto fail;
     bank->file = audio_file_create(source);
     if (!bank->file) {
-        release(g, handles);
+        guest_release(g, handles);
         goto fail;
     }
     bank->count = count;
@@ -324,7 +324,7 @@ static uint32_t sample_load(Game *g, int index, uint32_t source, uint32_t mode, 
     uint32_t handles = bank ? allocate(g, 32) : 0;
     AudioFile *audio = handles ? audio_file_create_memory(wave, length) : NULL;
     if (!audio) {
-        release(g, handles);
+        guest_release(g, handles);
         free(bank);
         free(wave);
         g->sound_error = FMOD_MEMORY;

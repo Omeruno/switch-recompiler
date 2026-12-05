@@ -4,6 +4,13 @@
 
 enum { PROCESS_HEAP_HANDLE = 0xa00, HEAP_NO_SERIALIZE = 0x01, HEAP_ZERO_MEMORY = 0x08 };
 
+static uint64_t performance_counter(const Game *g)
+{
+    if (g->realtime_guest_clock)
+        return (native_now_ns() - g->guest_clock_start_ns) / 1000;
+    return g->presents < 136 ? 1 : 1 + (uint64_t)(g->presents - 136) * 16667;
+}
+
 bool win32_dispatch(Game *g, const Import *call)
 {
     const char *name = call->name;
@@ -33,16 +40,19 @@ bool win32_dispatch(Game *g, const Import *call)
     if (IS("HeapFree")) {
         uint32_t memory = arg(g, 2);
         bool valid = a == PROCESS_HEAP_HANDLE && !(arg(g, 1) & ~HEAP_NO_SERIALIZE) &&
-                     memory < RESOURCE_HEAP_START && release(g, memory);
+                     guest_release(g, memory);
         if (!valid)
             g->threads[g->current_thread].last_error = 87;
         return result(g, valid, 12);
     }
-    uint64_t ticks = g->presents < 136 ? 1 : 1 + (uint64_t)(g->presents - 136) * 16667;
-    if (IS("GetTickCount"))
-        return result(g, g->presents < 136 ? 1 : (uint32_t)(ticks / 1000), 0);
+    if (IS("GetTickCount")) {
+        uint32_t millis = !g->realtime_guest_clock && g->presents < 136 ? 1 : performance_counter(g) / 1000;
+        return result(g, millis, 0);
+    }
     if (IS("GetSystemTimeAsFileTime") || IS("QueryPerformanceCounter") || IS("QueryPerformanceFrequency")) {
-        wr64(a, IS("QueryPerformanceFrequency") ? 1000000 : IS("QueryPerformanceCounter") ? ticks : 1);
+        if (!a || !game_bytes(g, a, sizeof(uint64_t)))
+            return result(g, 0, 4);
+        wr64(a, IS("QueryPerformanceFrequency") ? 1000000 : IS("QueryPerformanceCounter") ? performance_counter(g) : 1);
         return result(g, 1, 4);
     }
     if (IS("GetSystemTime") || IS("GetLocalTime")) {

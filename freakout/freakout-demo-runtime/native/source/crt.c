@@ -535,7 +535,7 @@ bool crt_dispatch(Game *g, const Import *call)
         return result(g, pointer, 0);
     }
     if (IS("free") || IS("??3@YAXPAX@Z") || IS("??_V@YAXPAX@Z"))
-        return release(g, a) && result(g, 0, 0);
+        return guest_release(g, a) && result(g, 0, 0);
     if (IS("realloc")) {
         uint32_t size = arg(g, 1), pointer = reallocate(g, a, size);
         if (!pointer && size)
@@ -582,6 +582,12 @@ bool crt_dispatch(Game *g, const Import *call)
     }
     if (IS("toupper") || IS("tolower"))
         return result(g, a > 255 ? a : (uint32_t)(IS("toupper") ? toupper(a) : tolower(a)), 0);
+    if (IS("towupper")) {
+        uint16_t wide = a;
+        if (wide >= 'a' && wide <= 'z')
+            wide -= 'a' - 'A';
+        return result(g, wide, 0);
+    }
     if (IS("isalnum") || IS("isalpha") || IS("iscntrl") || IS("isdigit") || IS("isprint") || IS("isspace")) {
         if (a > 255)
             return result(g, 0, 0);

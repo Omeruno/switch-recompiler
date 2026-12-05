@@ -144,7 +144,7 @@ static void insert_free_span(Heap *g, uint32_t start, uint32_t size)
     g->free_spans[i].size = size;
 }
 
-static uint32_t heap_allocate(Heap *g, uint32_t size)
+static uint32_t heap_allocate(Heap *g, uint32_t size, SpanKind kind)
 {
     if (size > LOW_SIZE - HEAP_START)
         return 0;
@@ -154,7 +154,7 @@ static uint32_t heap_allocate(Heap *g, uint32_t size)
         if (g->span_count == MAX_SPANS || size > g->limit - g->top)
             return 0;
         uint32_t address = g->top;
-        g->spans[g->span_count++] = (Span){address, size, true};
+        g->spans[g->span_count++] = (Span){address, size, kind};
         g->top += size;
         return address;
     }
@@ -165,32 +165,32 @@ static uint32_t heap_allocate(Heap *g, uint32_t size)
     if (remaining && g->span_count == MAX_SPANS)
         return 0;
     remove_free_span(g, fit);
-    *span = (Span){address, size, true};
+    *span = (Span){address, size, kind};
     if (remaining) {
         memmove(span + 2, span + 1, (g->span_count++ - index - 1) * sizeof *span);
-        span[1] = (Span){address + size, remaining, false};
+        span[1] = (Span){address + size, remaining, SPAN_FREE};
         insert_free_span(g, address + size, remaining);
     }
     return address;
 }
 
-static bool heap_release(Heap *g, uint32_t address)
+static bool heap_release(Heap *g, uint32_t address, SpanKind kind)
 {
     if (!address)
         return true;
     size_t i = span_index(g, address);
     Span *span = g->spans + i;
-    if (i == g->span_count || span->start != address || !span->used)
+    if (i == g->span_count || span->start != address || span->kind != kind)
         return false;
-    span->used = false;
-    if (i && !span[-1].used) {
+    span->kind = SPAN_FREE;
+    if (i && span[-1].kind == SPAN_FREE) {
         --i;
         --span;
         remove_free_span(g, free_span_index(g, span->start, span->size));
         span->size += span[1].size;
         memmove(span + 1, span + 2, (--g->span_count - i - 1) * sizeof *span);
     }
-    if (i + 1 < g->span_count && !span[1].used) {
+    if (i + 1 < g->span_count && span[1].kind == SPAN_FREE) {
         remove_free_span(g, free_span_index(g, span[1].start, span[1].size));
         span->size += span[1].size;
         memmove(span + 1, span + 2, (--g->span_count - i - 1) * sizeof *span);
@@ -206,7 +206,7 @@ static bool heap_release(Heap *g, uint32_t address)
 
 uint32_t allocate(Game *g, uint32_t size)
 {
-    return heap_allocate(&g->heap, size);
+    return heap_allocate(&g->heap, size, SPAN_GUEST);
 }
 
 uint32_t reallocate(Game *g, uint32_t address, uint32_t size)
@@ -215,31 +215,45 @@ uint32_t reallocate(Game *g, uint32_t address, uint32_t size)
         return allocate(g, size);
     Heap *heap = &g->heap;
     size_t i = span_index(heap, address);
-    if (i == heap->span_count || heap->spans[i].start != address || !heap->spans[i].used)
+    if (i == heap->span_count || heap->spans[i].start != address || heap->spans[i].kind != SPAN_GUEST)
         return 0;
     if (!size) {
-        heap_release(heap, address);
+        heap_release(heap, address, SPAN_GUEST);
         return 0;
     }
     uint32_t previous = heap->spans[i].size;
     if (size <= previous)
         return address;
-    uint32_t next = heap_allocate(heap, size);
+    uint32_t next = heap_allocate(heap, size, SPAN_GUEST);
     if (!next)
         return 0;
     memcpy(guest_pointer(next), guest_pointer(address), previous);
-    heap_release(heap, address);
+    heap_release(heap, address, SPAN_GUEST);
     return next;
 }
 
 uint32_t resource_allocate(Game *g, uint32_t size)
 {
-    return heap_allocate(&g->resources, size);
+    uint32_t address = heap_allocate(&g->resources, size, SPAN_RESOURCE);
+    if (address)
+        return address;
+    address = heap_allocate(&g->heap, size, SPAN_RESOURCE);
+    if (address && !g->resource_spill_reported) {
+        fprintf(g->log, "DX9 resource uses free guest heap at Present #%u (%u bytes)\n", g->presents, size);
+        g->resource_spill_reported = true;
+    }
+    return address;
 }
 
 bool release(Game *g, uint32_t address)
 {
-    return heap_release(address < RESOURCE_HEAP_START ? &g->heap : &g->resources, address);
+    Heap *heap = address < RESOURCE_HEAP_START ? &g->heap : &g->resources;
+    return heap_release(heap, address, SPAN_RESOURCE);
+}
+
+bool guest_release(Game *g, uint32_t address)
+{
+    return heap_release(&g->heap, address, SPAN_GUEST);
 }
 
 uint32_t arg(Game *game, unsigned index)
@@ -518,12 +532,15 @@ bool game_step(Game *game)
                 call->dll, call->name, address, rd32(game->cpu.esp));
     } else {
         fprintf(game->log, "Untranslated code at %08x esp=%08x\n", address, game->cpu.esp);
-        fputs("Recent dispatcher entries:", game->log);
-        unsigned count = game->recent_count < COUNT(game->recent) ? game->recent_count : COUNT(game->recent);
-        for (unsigned i = game->recent_count - count; i < game->recent_count; ++i)
-            fprintf(game->log, " %08x", game->recent[i % COUNT(game->recent)]);
-        fputc('\n', game->log);
     }
+    fprintf(game->log, "Guest stop at Present #%u, thread %u, eip=%08x esp=%08x ebp=%08x\n",
+            game->presents, game->current_thread, game->cpu.eip, game->cpu.esp, game->cpu.ebp);
+    fputs("Recent dispatcher entries:", game->log);
+    unsigned count = game->recent_count < COUNT(game->recent) ? game->recent_count : COUNT(game->recent);
+    for (unsigned i = game->recent_count - count; i < game->recent_count; ++i)
+        fprintf(game->log, " %08x", game->recent[i % COUNT(game->recent)]);
+    fputc('\n', game->log);
+    fflush(game->log);
     if (!game->stop)
         game->stop = "runtime stopped";
     return false;

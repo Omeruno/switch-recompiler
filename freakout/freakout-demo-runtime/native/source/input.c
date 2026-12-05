@@ -32,7 +32,7 @@ bool input_enum_return(Game *g)
     if (g->cpu.eax && ++g->input_enum.index < g->input_enum.count)
         return call_enum(g);
     g->cpu = g->input_enum.caller;
-    release(g, g->input_enum.data);
+    guest_release(g, g->input_enum.data);
     g->input_enum.data = 0;
     return result(g, 0, g->input_enum.pop);
 }

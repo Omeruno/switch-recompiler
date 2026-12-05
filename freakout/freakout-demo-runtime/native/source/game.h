@@ -22,7 +22,8 @@ typedef struct { const char *dll, *name; } Import;
 typedef struct { const char *dll; const char *const *names; size_t count; } Methods;
 typedef struct { uint32_t slot, target; } ImportBinding;
 typedef struct { const char *name; uint32_t base, size; uint8_t sha256[32]; } Module;
-typedef struct { uint32_t start, size; bool used; } Span;
+typedef enum { SPAN_FREE, SPAN_GUEST, SPAN_RESOURCE } SpanKind;
+typedef struct { uint32_t start, size; SpanKind kind; } Span;
 typedef struct {
     size_t span_count, free_span_count;
     Span spans[MAX_SPANS];
@@ -113,6 +114,8 @@ typedef struct {
     char *pending_save[MAX_FILES], *save_path[MAX_FILES];
     bool archive_file[MAX_FILES];
     unsigned archive_reads, uploads;
+    bool resource_spill_reported, realtime_guest_clock;
+    uint64_t guest_clock_start_ns;
     struct Search *searches[MAX_SEARCHES];
     unsigned sound_driver, sound_output, sound_error;
     uint32_t distance_factor, audio_rate, audio_channels;
@@ -187,6 +190,7 @@ uint32_t allocate(Game *game, uint32_t size);
 uint32_t reallocate(Game *g, uint32_t address, uint32_t size);
 uint32_t resource_allocate(Game *g, uint32_t size);
 bool release(Game *game, uint32_t address);
+bool guest_release(Game *game, uint32_t address);
 uint32_t arg(Game *game, unsigned index);
 bool result(Game *game, uint32_t eax, unsigned pop);
 uint32_t add_import(Game *game, const char *dll, const char *name);
