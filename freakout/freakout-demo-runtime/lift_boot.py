@@ -450,6 +450,37 @@ static inline __attribute__((always_inline)) uint8_t *guest_pointer(uint32_t add
 """
 
 
+def defer_parity(runtime):
+    runtime, writes = re.subn(r"c->pf = parity8\((?:\(uint8_t\))?(\w+)\);",
+                              r"c->pf = 0x100u | \1;", runtime)
+    if not writes or runtime.count("parity8(") != 1 or runtime.count("(c->pf << 2)") != 1:
+        raise RuntimeError("PCRecomp parity helpers changed")
+    runtime = runtime.replace("flags as discrete bits (0/1)",
+                              "flags as bits, except PF can hold an arithmetic result")
+    runtime = runtime.replace("(c->pf << 2)", "(fo_parity_flag(c) << 2)")
+    return runtime.replace("static inline uint32_t eflags_pack", """/* Bit 8 distinguishes an arithmetic result from a literal flag written by
+ * SAHF, POPF, x87/SSE comparisons or CPU initialization. */
+static inline uint32_t fo_parity_flag(const CPU *c)
+{
+    uint32_t source = c->pf;
+    if (!(source & 0x100u))
+        return source;
+    uint32_t folded = (source ^ (source >> 4)) & 15;
+    return (0x9669u >> folded) & 1;
+}
+
+static inline uint32_t eflags_pack""")
+
+
+def inline_hot_helpers(runtime):
+    helpers = ("rd32", "wr32", "rdf32", "wrf32", "flags_add", "flags_sub", "flags_logicz")
+    signature = r"^static inline(?=\s+\w+\s+(?:" + "|".join(helpers) + r")\s*\()"
+    runtime, count = re.subn(signature, "static inline __attribute__((always_inline))", runtime, flags=re.M)
+    if count != len(helpers):
+        raise RuntimeError("PCRecomp memory or arithmetic helpers changed")
+    return runtime
+
+
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY,
          static_coverage=False):
     sys.path.insert(0, str(upstream / "tools/lift"))
@@ -501,7 +532,8 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 raise RuntimeError(f"cannot disassemble block {address:#x}")
             lifter.func_start, lifter.func_end = address, address + length
             lifter.jumptables = {}
-            code = [f"static void L_{address:08X}(CPU *c) {{"]
+            # CPU state lives outside guest RAM and the loaded CRT image.
+            code = [f"static void L_{address:08X}(CPU *restrict c) {{"]
             for index, ins in enumerate(instructions):
                 mnemonic = ins.mnemonic.split()[-1]
                 last = index + 1 == len(instructions)
@@ -511,6 +543,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 for line in lines:
                     if "unimplemented" in line.lower() or "unsupported" in line.lower() or "TODO" in line:
                         skipped.append((ins.address, ins.mnemonic, line))
+                    line = re.sub(r"\bc->pf\b(?!\s*=(?!=))", "fo_parity_flag(c)", line)
                     code.append(f"    {line}")
                 if not last and (mnemonic == "call" or mnemonic == "ret" or mnemonic.startswith("j")):
                     raise RuntimeError(f"control transfer inside block at {ins.address:#x}")
@@ -542,7 +575,7 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
 #define FO_SKIN_DEFORM 0x{skin_deform:08x}u
 #define FO_SKIN_MATRICES 0x{skin_matrices:08x}u
 #define FO_SKIN_VTABLE 0x{skin_vtable:08x}u
-""" + GUEST_POINTER_HEADER + runtime)
+""" + GUEST_POINTER_HEADER + inline_hot_helpers(defer_parity(runtime)))
     entries = "\n".join(f"    {{ 0x{address:08x}u, L_{address:08X} }},"
                         for address, _ in sorted(routines))
     game_addresses = [address for address, _ in routines if address < RUNTIME_BASE]
@@ -551,12 +584,25 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
     crt_start = min(crt_addresses, default=RUNTIME_BASE)
     game_span = max(game_addresses, default=game_start) - game_start + 1
     crt_span = max(crt_addresses, default=crt_start) - crt_start + 1
-    index_type = "uint16_t" if len(routines) <= 65535 else "uint32_t"
+    index_type = "int32_t" if static_coverage else "uint16_t" if len(routines) <= 65535 else "uint32_t"
     lookup_data = f"""
 #define GAME_CODE_START 0x{game_start:x}u
 #define RUNTIME_CODE_START 0x{crt_start:x}u
 static {index_type} game_index[{game_span}], runtime_index[{crt_span}];
 """
+    lookup_encoding = "index = i + 1;"
+    lookup_decoding = "return index ? blocks[index - 1].run : NULL;"
+    if static_coverage:
+        lookup_data += """
+uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c);
+"""
+        # All routines live in this executable. Relative function addresses
+        # let the 32-bit dense table resolve a block in one memory load.
+        lookup_encoding = """intptr_t relative = (intptr_t)blocks[i].run - (intptr_t)advance;
+        if (!relative || relative < INT32_MIN || relative > INT32_MAX)
+            __builtin_trap();
+        index = (int32_t)relative;"""
+        lookup_decoding = "return index ? (BlockRunner)((intptr_t)advance + index) : NULL;"
     boundary = ""
     if not boot.stop_at_winmain:
         boundary = f"if (c->eip == 0x{boot.winmain_address:08x}u && !seen_winmain++) return c->eip;"
@@ -629,7 +675,8 @@ uint8_t *guest_pointer_high(uint32_t address)
 }
 
 """ + blocks + """
-struct Block { uint32_t address; void (*run)(CPU *); };
+typedef void (*BlockRunner)(CPU *);
+struct Block { uint32_t address; BlockRunner run; };
 static const struct Block blocks[] = {
 """ + entries + """
 };
@@ -640,24 +687,26 @@ static void init_lookup(void)
 {
     for (size_t i = 0; i < sizeof blocks / sizeof blocks[0]; ++i) {
         uint32_t offset = blocks[i].address - GAME_CODE_START;
+        """ + index_type + """ index;
+        """ + lookup_encoding + """
         if (offset < sizeof game_index / sizeof game_index[0])
-            game_index[offset] = i + 1;
+            game_index[offset] = index;
         else
-            runtime_index[blocks[i].address - RUNTIME_CODE_START] = i + 1;
+            runtime_index[blocks[i].address - RUNTIME_CODE_START] = index;
     }
     lookup_ready = 1;
 }
 
-static inline const struct Block *lookup(uint32_t address)
+static inline BlockRunner lookup(uint32_t address)
 {
     uint32_t game_offset = address - GAME_CODE_START;
     uint32_t runtime_offset = address - RUNTIME_CODE_START;
-    size_t index = 0;
+    """ + index_type + """ index = 0;
     if (game_offset < sizeof game_index / sizeof game_index[0])
         index = game_index[game_offset];
     else if (runtime_offset < sizeof runtime_index / sizeof runtime_index[0])
         index = runtime_index[runtime_offset];
-    return index ? &blocks[index - 1] : NULL;
+    """ + lookup_decoding + """
 }
 
 uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c)
@@ -668,10 +717,10 @@ uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c)
     runtime_mem = runtime;
     for (unsigned count = 0; count < 2048; count++) {
 """ + boundary + """
-        const struct Block *block = lookup(c->eip);
+        BlockRunner block = lookup(c->eip);
         if (!block)
             return c->eip;
-        block->run(c);
+        block(c);
     }
     return 0;
 }

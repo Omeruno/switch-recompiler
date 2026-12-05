@@ -72,6 +72,7 @@ struct NativeGpu {
     bool target_alpha, target_dirty;
     unsigned scene_x, scene_y, scene_width, scene_height;
     unsigned arena, cursor, upload_epoch, submitted_draws, frames, vertex_shader_draws;
+    unsigned offscreen_draws, synchronous_submits;
 #ifdef FO_STEAM_GPU_TEST
     bool vertex_program_seen[COUNT(gpu_programs)];
 #endif
@@ -202,6 +203,7 @@ static bool submit(struct NativeGpu *gpu)
         report_time(gpu, true);
     if (!submit_commands(gpu))
         return false;
+    ++gpu->synchronous_submits;
     dkQueueWaitIdle(gpu->queue);
     if (dkQueueIsInErrorState(gpu->queue))
         return false;
@@ -553,10 +555,14 @@ bool gpu_present(Game *game)
     ++gpu->frames;
     begin(gpu);
     if (gpu->frames == 1 || !(gpu->frames % 30))
-        fprintf(game->log, "Live deko3d frame #%u: %u draws (%u with GPU vertex shading), 1280x720 swapchain\n",
-                game->presents, gpu->submitted_draws, gpu->vertex_shader_draws);
+        fprintf(game->log, "Live deko3d frame #%u: %u draws (%u with GPU vertex shading), 1280x720 swapchain, "
+                "%u offscreen draws, %u synchronous submits\n",
+                game->presents, gpu->submitted_draws, gpu->vertex_shader_draws,
+                gpu->offscreen_draws, gpu->synchronous_submits);
     gpu->submitted_draws = 0;
     gpu->vertex_shader_draws = 0;
+    gpu->offscreen_draws = 0;
+    gpu->synchronous_submits = 0;
     return true;
 }
 
@@ -1083,6 +1089,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
                         (geometry->index_count - 2) * 3;
     gpu->expanded_bytes += expanded * sizeof(GpuVertex);
     ++gpu->submitted_draws;
+    gpu->offscreen_draws += !main_target;
     return true;
 }
 #endif
