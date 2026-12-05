@@ -8,7 +8,7 @@
 
 enum {
     COMMAND_BYTES = 1024 * 1024, UPLOAD_BYTES = 16 * 1024 * 1024,
-    MAX_GPU_TEXTURES = MAX_TEXTURES + MAX_SURFACES, SAMPLER_COUNT = 18,
+    MAX_GPU_TEXTURES = MAX_TEXTURES + MAX_SURFACES, SAMPLER_COUNT = 3 * 3 * 2 * 2 * 3,
     HD_WIDTH = 1280, HD_HEIGHT = 720, FRAME_COUNT = 2, GEOMETRY_CACHE_SIZE = 256,
 };
 static const uint32_t upload_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
@@ -20,8 +20,8 @@ typedef struct {
     DkMemBlock memory;
     DkImage image;
     const Surface *surface;
-    uint32_t generation;
-    unsigned width, height;
+    uint32_t generations[MAX_MIPS], checked_generation;
+    unsigned width, height, levels;
     DkImageFormat format;
     bool target, rendered;
 } GpuTexture;
@@ -77,6 +77,7 @@ struct NativeGpu {
     bool vertex_program_seen[COUNT(gpu_programs)];
 #endif
     uint64_t geometry_bytes, reused_geometry_bytes, expanded_bytes, compressed_uploads, rgba_uploads;
+    unsigned mip_uploads;
 };
 
 static unsigned align_up(unsigned size, unsigned alignment)
@@ -92,13 +93,14 @@ static DkMemBlock memory(struct NativeGpu *gpu, unsigned size, unsigned flags)
     return dkMemBlockCreate(&maker);
 }
 
-static DkMemBlock image(struct NativeGpu *gpu, DkImage *target, unsigned width, unsigned height,
-                       DkImageFormat format, unsigned usage)
+static DkMemBlock image_levels(struct NativeGpu *gpu, DkImage *target, unsigned width, unsigned height,
+                              unsigned levels, DkImageFormat format, unsigned usage)
 {
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, gpu->device);
     maker.dimensions[0] = width;
     maker.dimensions[1] = height;
+    maker.mipLevels = levels;
     maker.format = format;
     maker.flags = usage;
     DkImageLayout layout;
@@ -108,6 +110,12 @@ static DkMemBlock image(struct NativeGpu *gpu, DkImage *target, unsigned width, 
     if (storage)
         dkImageInitialize(target, &layout, storage, 0);
     return storage;
+}
+
+static DkMemBlock image(struct NativeGpu *gpu, DkImage *target, unsigned width, unsigned height,
+                       DkImageFormat format, unsigned usage)
+{
+    return image_levels(gpu, target, width, height, 1, format, usage);
 }
 
 static unsigned sampler_offset(void)
@@ -319,7 +327,9 @@ bool gpu_start(Game *game)
         dkSamplerDefaults(&sampler);
         sampler.wrapMode[0] = wrap[i % 3];
         sampler.wrapMode[1] = wrap[(i / 3) % 3];
-        sampler.minFilter = sampler.magFilter = i < 9 ? DkFilter_Linear : DkFilter_Nearest;
+        sampler.minFilter = (i / 9) & 1 ? DkFilter_Linear : DkFilter_Nearest;
+        sampler.magFilter = (i / 18) & 1 ? DkFilter_Linear : DkFilter_Nearest;
+        sampler.mipFilter = DkMipFilter_None + i / 36;
         DkSamplerDescriptor descriptor;
         dkSamplerDescriptorInitialize(&descriptor, &sampler);
         memcpy(table + sampler_offset() + i * sizeof descriptor, &descriptor, sizeof descriptor);
@@ -347,8 +357,9 @@ void gpu_close(Game *game)
                 (unsigned long long)gpu->geometry_bytes, (unsigned long long)gpu->reused_geometry_bytes,
                 (unsigned long long)gpu->expanded_bytes);
     if (gpu->compressed_uploads || gpu->rgba_uploads)
-        fprintf(game->log, "deko3d texture uploads: %llu compressed bytes, %llu RGBA bytes\n",
-                (unsigned long long)gpu->compressed_uploads, (unsigned long long)gpu->rgba_uploads);
+        fprintf(game->log, "deko3d texture uploads: %llu compressed bytes, %llu RGBA bytes, %u mip uploads\n",
+                (unsigned long long)gpu->compressed_uploads, (unsigned long long)gpu->rgba_uploads,
+                gpu->mip_uploads);
     if (gpu->queue)
         dkQueueWaitIdle(gpu->queue);
     if (gpu->timers)
@@ -627,6 +638,42 @@ bool gpu_uses_compressed_texture(const Surface *surface)
     return compressed_format(surface) != DkImageFormat_None;
 }
 
+static bool upload_texture_level(Game *game, GpuTexture *entry, const Surface *surface,
+                                 unsigned level, bool compressed, bool fresh)
+{
+    struct NativeGpu *gpu = game->gpu;
+    unsigned bytes = compressed ? surface_bytes(surface) : surface->width * surface->height * 4;
+    uint32_t *decoded = !compressed && !surface->decoded ? decode_texture(game, surface) : NULL;
+    const void *pixels = compressed ? (const void *)game_bytes(game, surface->data, bytes) :
+                         surface->decoded ? surface->decoded : decoded;
+    unsigned offset;
+    bool ready = pixels && reserve(gpu, bytes, &offset);
+    if (ready) {
+        uint8_t *upload = dkMemBlockGetCpuAddr(gpu->upload);
+        memcpy(upload + offset, pixels, bytes);
+    }
+    free(decoded);
+    if (!ready)
+        return false;
+
+    DkImageView view;
+    dkImageViewDefaults(&view, &entry->image);
+    view.mipLevelOffset = level;
+    view.mipLevelCount = 1;
+    const DkCopyBuf buffer = {.addr = dkMemBlockGetGpuAddr(gpu->upload) + offset};
+    const DkImageRect rect = {0, 0, 0, surface->width, surface->height, 1};
+    if (!fresh)
+        dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
+    dkCmdBufCopyBufferToImage(gpu->commands, &buffer, &view, &rect, 0);
+    entry->generations[level] = surface->gpu_generation;
+    if (compressed)
+        gpu->compressed_uploads += bytes;
+    else
+        gpu->rgba_uploads += bytes;
+    gpu->mip_uploads += level != 0;
+    return true;
+}
+
 static int texture(Game *game, const Surface *source, bool as_target)
 {
     struct NativeGpu *gpu = game->gpu;
@@ -647,62 +694,54 @@ static int texture(Game *game, const Surface *source, bool as_target)
         return -1;
     GpuTexture *entry = &gpu->textures[i];
     if (entry->surface == source && (entry->rendered ||
-        (source->gpu_generation && entry->generation == source->gpu_generation)))
+        (source->gpu_generation && entry->checked_generation == game->texture_generation)))
         return i;
     if (!as_target && !source->gpu_generation)
         return -1;
     bool target = (source->usage & 1) != 0;
-    unsigned bytes = compressed ? surface_bytes(source) : source->width * source->height * 4;
-    const void *pixels = compressed ? game_bytes(game, source->data, bytes) : (const void *)source->decoded;
-    if (!pixels)
-        return -1;
+    unsigned levels = 1;
+    while (!target && levels < source->mip_count && source[levels].gpu_generation)
+        ++levels;
     if (entry->memory && (entry->target != target || entry->format != format ||
-                          entry->width != source->width || entry->height != source->height)) {
+                          entry->width != source->width || entry->height != source->height ||
+                          entry->levels != levels)) {
         if (!submit(gpu))
             return -1;
         dkMemBlockDestroy(entry->memory);
         entry->memory = NULL;
-        entry->generation = 0;
+        memset(entry->generations, 0, sizeof entry->generations);
     }
-    unsigned offset = 0;
-    uint32_t generation = source->gpu_generation;
-    if (generation && !reserve(gpu, bytes, &offset))
-        return -1;
     bool fresh = !entry->memory;
     if (fresh) {
-        entry->memory = image(gpu, &entry->image, source->width, source->height, format,
-                              target ? DkImageFlags_UsageRender : 0);
+        entry->memory = image_levels(gpu, &entry->image, source->width, source->height, levels, format,
+                                     target ? DkImageFlags_UsageRender : 0);
         if (!entry->memory)
             return -1;
         entry->width = source->width;
         entry->height = source->height;
         entry->target = target;
         entry->format = format;
-    }
-    entry->surface = source;
-    entry->generation = generation;
-    DkImageView view;
-    dkImageViewDefaults(&view, &entry->image);
-    if (generation) {
-        uint8_t *upload = dkMemBlockGetCpuAddr(gpu->upload);
-        memcpy(upload + offset, pixels, bytes);
-        if (compressed)
-            gpu->compressed_uploads += bytes;
-        else
-            gpu->rgba_uploads += bytes;
-        const DkCopyBuf buffer = {.addr = dkMemBlockGetGpuAddr(gpu->upload) + offset};
-        const DkImageRect rect = {0, 0, 0, source->width, source->height, 1};
-        if (!fresh)
-            dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
-        dkCmdBufCopyBufferToImage(gpu->commands, &buffer, &view, &rect, 0);
-    }
-    if (fresh) {
+        entry->levels = levels;
+        DkImageView view;
+        dkImageViewDefaults(&view, &entry->image);
         DkImageDescriptor descriptor;
         dkImageDescriptorInitialize(&descriptor, &view, false, false);
         uint8_t *table = dkMemBlockGetCpuAddr(gpu->descriptors);
         memcpy(table + i * sizeof descriptor, &descriptor, sizeof descriptor);
     }
-    dkCmdBufBarrier(gpu->commands, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    entry->surface = source;
+    bool changed = fresh;
+    for (unsigned level = 0; level < levels; ++level) {
+        uint32_t generation = source[level].gpu_generation;
+        if (!generation || entry->generations[level] == generation)
+            continue;
+        if (!upload_texture_level(game, entry, &source[level], level, compressed, fresh))
+            return -1;
+        changed = true;
+    }
+    if (changed)
+        dkCmdBufBarrier(gpu->commands, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    entry->checked_generation = game->texture_generation;
     return i;
 }
 
@@ -769,7 +808,7 @@ bool gpu_set_target(Game *game, Surface *color, Surface *depth)
         bind_target(gpu);
     }
     if (color_entry && !color_entry->rendered) {
-        if (!color_entry->generation) {
+        if (!color_entry->generations[0]) {
             const float black[4] = {0, 0, 0, !gpu->target_alpha};
             dkCmdBufClearColor(gpu->commands, 0, DkColorMask_RGBA, black);
         }
@@ -791,7 +830,8 @@ void gpu_release_surface(Game *game, const Surface *surface)
         GpuTexture *entry = &gpu->textures[i];
         if (entry->surface == surface) {
             entry->surface = NULL;
-            entry->generation = 0;
+            entry->checked_generation = 0;
+            memset(entry->generations, 0, sizeof entry->generations);
             entry->rendered = false;
             bound = gpu->target_color == &entry->image;
             break;
@@ -900,8 +940,9 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         if (index < 0 || &gpu->textures[index].image == gpu->target_color)
             return false;
         unsigned sampler = (u > 1 ? u - 1 : 0) + 3 * (v > 1 ? v - 1 : 0);
-        if (game->pixel_shader && game->samplers[slot][5] == 1 && game->samplers[slot][6] == 1)
-            sampler += 9;
+        const uint32_t *state = game->samplers[slot];
+        sampler += 9 * (state[6] >= 2) + 18 * (state[5] >= 2);
+        sampler += 36 * (state[7] <= 2 ? state[7] : 0);
         handles[slot] = dkMakeTextureHandle(index, sampler);
     }
 

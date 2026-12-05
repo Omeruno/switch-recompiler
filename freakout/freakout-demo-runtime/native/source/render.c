@@ -319,7 +319,7 @@ uint32_t *decode_texture(Game *g, const Surface *s)
         return NULL;
     unsigned mode = s->format == 0x31545844u ? 1 : s->format == 0x33545844u ? 3 :
                     s->format == 0x35545844u ? 5 : 0;
-    if (!mode && s->format != 20 && s->format != 21 && s->format != 22)
+    if (!mode && s->format != 20 && s->format != 21 && s->format != 22 && s->format != 50)
         return NULL;
     uint32_t *pixels = malloc((size_t)s->width * s->height * sizeof *pixels);
     if (!pixels)
@@ -330,11 +330,12 @@ uint32_t *decode_texture(Game *g, const Surface *s)
         return NULL;
     }
     if (!mode) {
-        unsigned pitch = surface_pitch(s), bytes = s->format == 20 ? 3 : 4;
+        unsigned pitch = surface_pitch(s), bytes = s->format == 50 ? 1 : s->format == 20 ? 3 : 4;
         for (unsigned y = 0; y < s->height; ++y) {
             const uint8_t *row = data + y * pitch;
             for (unsigned x = 0; x < s->width; ++x, row += bytes)
-                pixels[y * s->width + x] = rgba(row[2], row[1], row[0], s->format == 21 ? row[3] : 255);
+                pixels[y * s->width + x] = bytes == 1 ? rgba(row[0], row[0], row[0], 255) :
+                    rgba(row[2], row[1], row[0], s->format == 21 ? row[3] : 255);
         }
         return pixels;
     }

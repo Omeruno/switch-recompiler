@@ -33,7 +33,8 @@ typedef struct {
 typedef struct { uint32_t next, end, stack, ret; } Constructors;
 typedef struct {
     uint32_t format, usage, pool, width, height, data, refs;
-    bool locked;
+    bool locked, read_only;
+    uint8_t mip_count;
     uint32_t *decoded;
     float *depth_samples;
     uint8_t *stencil_samples;

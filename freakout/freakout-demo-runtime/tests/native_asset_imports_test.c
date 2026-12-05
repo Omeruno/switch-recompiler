@@ -132,6 +132,49 @@ static unsigned image_bundle_test(Game *game, uint32_t data, const char *path)
     return tests;
 }
 
+static void tga_and_lock_test(Game *game, uint32_t data)
+{
+    const uint8_t tga[] = {
+        0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 16,
+        0x80, 0, 0, 255, 2, 0, 255, 0, 255, 0, 0, 255, 255, 255,
+    };
+    const uint32_t expected[] = {0xffffffffu, 0xffff0000u, 0xff00ff00u, 0xff0000ffu};
+    const char *d3dx = "d3dx9_30.dll", *d3d = "IDirect3DTexture9";
+    uint32_t output = data + 256, rectangle = data + 512;
+    memcpy(guest_pointer(data), tga, sizeof tga);
+    assert(!call(game, d3dx, "D3DXGetImageInfoFromFileInMemory", (uint32_t[]){data, sizeof tga, output}, 3));
+    assert(rd32(output) == 2 && rd32(output + 4) == 2 && rd32(output + 24) == 2);
+    assert(call(game, d3dx, "D3DXCreateTextureFromFileInMemory",
+                (uint32_t[]){game->device, data, sizeof tga - 1, output}, 4) == 0x88760b59u);
+    assert(!call(game, d3dx, "D3DXCreateTextureFromFileInMemory",
+                 (uint32_t[]){game->device, data, sizeof tga, output}, 4));
+    Texture *texture = &game->textures[0];
+    Surface *surface = &texture->mip[0];
+    uint32_t *pixels = decode_texture(game, surface);
+    assert(pixels && !memcmp(pixels, expected, sizeof expected));
+    free(pixels);
+
+    uint32_t generation = surface->gpu_generation;
+    memcpy(guest_pointer(rectangle), &(D3DRect){1, 0, 2, 1}, sizeof(D3DRect));
+    assert(!call(game, d3d, "LockRect", (uint32_t[]){texture->handle, 0, output, rectangle, 0x10}, 5));
+    assert(rd32(output) == 8 && rd32(output + 4) == surface->data + 3);
+    assert(!call(game, d3d, "UnlockRect", (uint32_t[]){texture->handle, 0}, 2));
+    assert(surface->gpu_generation == generation);
+    assert(!d3d_texture_release(game, texture));
+
+    texture = d3d_texture_create(game, 8, 8, 2, 0, 0x31545844u, 1);
+    assert(texture && texture->mip[0].mip_count == 2);
+    surface = &texture->mip[0];
+    memcpy(guest_pointer(rectangle), &(D3DRect){4, 4, 8, 8}, sizeof(D3DRect));
+    assert(call(game, d3d, "LockRect", (uint32_t[]){texture->handle, 0, output, rectangle, 0x2000}, 5) ==
+           0x8876086cu);
+    assert(!call(game, d3d, "LockRect", (uint32_t[]){texture->handle, 0, output, rectangle, 0}, 5));
+    assert(rd32(output) == 16 && rd32(output + 4) == surface->data + 24);
+    memset(guest_pointer(surface->data), 0, surface_bytes(surface));
+    assert(!call(game, d3d, "UnlockRect", (uint32_t[]){texture->handle, 0}, 2));
+    assert(surface->gpu_generation && !d3d_texture_release(game, texture));
+}
+
 static void audio_test(Game *game, uint32_t data, const char *capture, const char *asset_wave)
 {
     const char *fmod = "fmod.dll";
@@ -185,6 +228,7 @@ int main(int argc, char **argv)
     assert(buffer);
     file_test(game, buffer);
     image_test(game, buffer);
+    tga_and_lock_test(game, buffer);
     if (argc >= 4)
         printf("Verified %u DDS images from supplied asset bundle\n", image_bundle_test(game, buffer, argv[3]));
     audio_test(game, buffer, argv[2], argc == 5 ? argv[4] : NULL);

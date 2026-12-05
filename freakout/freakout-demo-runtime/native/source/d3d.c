@@ -10,6 +10,8 @@
 #define MODULE 0x2d390001u
 #define IS(s) (!strcmp(name, (s)))
 
+enum { LOCK_READONLY = 0x10, LOCK_DISCARD = 0x2000 };
+
 static void caps(uint32_t address, uint32_t adapter, uint32_t type)
 {
     uint32_t data[76] = {
@@ -266,14 +268,20 @@ static uint32_t block_bytes(uint32_t format)
     return (format & 0x00ffffffu) == 0x00545844u && (format >> 24) >= '2' && (format >> 24) <= '5' ? 16 : 0;
 }
 
+static uint32_t pixel_bytes(uint32_t format)
+{
+    static const uint8_t sizes[] = {3, 4, 4, 2, 2, 2, 2, 0, 1};
+    if (format == 50)
+        return 1;
+    return format >= 20 && format <= 28 ? sizes[format - 20] : 0;
+}
+
 uint32_t surface_pitch(const Surface *s)
 {
-    static const uint8_t pixel_bytes[] = {3, 4, 4, 2, 2, 2, 2, 0, 1};
     uint32_t block = block_bytes(s->format);
     if (block)
         return ((s->width + 3) / 4) * block;
-    uint32_t bytes = s->format >= 20 && s->format <= 28 ? pixel_bytes[s->format - 20] : 0;
-    return (s->width * bytes + 3) & ~3u;
+    return (s->width * pixel_bytes(s->format) + 3) & ~3u;
 }
 
 uint32_t surface_bytes(const Surface *s)
@@ -282,13 +290,34 @@ uint32_t surface_bytes(const Surface *s)
     return rows * surface_pitch(s);
 }
 
-static bool lock(Game *g, Surface *s, uint32_t output, uint32_t rectangle, unsigned pop)
+static bool lock(Game *g, Surface *s, uint32_t output, uint32_t rectangle, uint32_t flags, unsigned pop)
 {
-    uint32_t size = surface_bytes(s);
-    if (rectangle || !size || s->locked || !output || !game_bytes(g, output, 8)) {
+    uint32_t size = surface_bytes(s), pitch = surface_pitch(s), offset = 0;
+    if (!size || s->locked || !output || !game_bytes(g, output, 8) ||
+        ((flags & LOCK_DISCARD) && (rectangle || (flags & LOCK_READONLY)))) {
         fprintf(g->log, "DX9 lock rejected: %ux%u format=%08x rectangle=%08x locked=%d\n",
                 s->width, s->height, s->format, rectangle, s->locked);
         return result(g, INVALID_CALL, pop);
+    }
+    if (rectangle) {
+        const uint8_t *source = game_bytes(g, rectangle, sizeof(D3DRect));
+        if (!source)
+            return result(g, INVALID_CALL, pop);
+        D3DRect rect;
+        memcpy(&rect, source, sizeof rect);
+        if (rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
+            rect.right > (int32_t)s->width || rect.bottom > (int32_t)s->height)
+            return result(g, INVALID_CALL, pop);
+        uint32_t block = block_bytes(s->format);
+        if (block) {
+            if ((rect.left | rect.top) & 3 ||
+                ((rect.right & 3) && rect.right != (int32_t)s->width) ||
+                ((rect.bottom & 3) && rect.bottom != (int32_t)s->height))
+                return result(g, INVALID_CALL, pop);
+            offset = (rect.top / 4) * pitch + (rect.left / 4) * block;
+        } else {
+            offset = rect.top * pitch + rect.left * pixel_bytes(s->format);
+        }
     }
     if (!s->data)
         s->data = resource_allocate(g, size);
@@ -298,8 +327,9 @@ static bool lock(Game *g, Surface *s, uint32_t output, uint32_t rectangle, unsig
         return result(g, INVALID_CALL, pop);
     }
     s->locked = true;
-    wr32(output, surface_pitch(s));
-    wr32(output + 4, s->data);
+    s->read_only = (flags & LOCK_READONLY) != 0;
+    wr32(output, pitch);
+    wr32(output + 4, s->data + offset);
     return result(g, S_OK, pop);
 }
 
@@ -308,6 +338,10 @@ static bool unlock(Game *g, Surface *s, unsigned level, unsigned pop)
     if (!s->locked)
         return result(g, INVALID_CALL, pop);
     s->locked = false;
+    if (s->read_only) {
+        s->read_only = false;
+        return result(g, S_OK, pop);
+    }
     free(s->decoded);
     s->decoded = NULL;
     s->gpu_generation = ++g->texture_generation;
@@ -350,16 +384,9 @@ static bool surface(Game *g, const char *name)
         return result(g, S_OK, 8);
     }
     if (IS("LockRect"))
-        return lock(g, s, arg(g, 1), arg(g, 2), 16);
-    if (IS("UnlockRect")) {
-        uint32_t self = arg(g, 0);
-        unsigned mip = 0;
-        for (unsigned i = 0; i < MAX_TEXTURES; ++i)
-            for (unsigned j = 0; j < g->textures[i].levels; ++j)
-                if (self == g->textures[i].surfaces[j])
-                    mip = j;
-        return unlock(g, s, mip, 4);
-    }
+        return lock(g, s, arg(g, 1), arg(g, 2), arg(g, 3), 16);
+    if (IS("UnlockRect"))
+        return unlock(g, s, parent ? (unsigned)(s - parent->mip) : 0, 4);
     return false;
 }
 
@@ -396,7 +423,7 @@ static bool texture(Game *g, const char *name)
         return result(g, S_OK, 12);
     }
     if (IS("LockRect"))
-        return lock(g, s, arg(g, 2), arg(g, 3), 20);
+        return lock(g, s, arg(g, 2), arg(g, 3), arg(g, 4), 20);
     if (IS("UnlockRect"))
         return unlock(g, s, level, 8);
     return false;
@@ -422,6 +449,7 @@ Texture *d3d_texture_create(Game *g, uint32_t width, uint32_t height, uint32_t l
             if (height > 1)
                 height >>= 1;
         }
+        t->mip[0].mip_count = levels;
         return t;
     }
     return NULL;
@@ -432,11 +460,11 @@ static bool create_texture(Game *g, uint32_t width, uint32_t height)
     uint32_t levels = arg(g, 3), output = arg(g, 7);
     if (!width || !height || width > 4096 || height > 4096 || !output || !game_bytes(g, output, 4))
         return result(g, INVALID_CALL, 36);
-    if (!levels) {
-        uint32_t longest = width > height ? width : height;
-        levels = 32 - __builtin_clz(longest);
-    }
-    if (levels > MAX_MIPS)
+    uint32_t longest = width > height ? width : height;
+    unsigned maximum = 32 - __builtin_clz(longest);
+    if (!levels)
+        levels = maximum;
+    if (levels > maximum)
         return result(g, INVALID_CALL, 36);
     Texture *texture = d3d_texture_create(g, width, height, levels, arg(g, 4), arg(g, 5), arg(g, 6));
     wr32(output, texture ? texture->handle : 0);
