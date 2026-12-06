@@ -104,6 +104,8 @@ static bool root(Game *g, const char *name)
         g->raster[D3D_BLEND_FACTOR] = UINT32_MAX;
         g->raster[D3D_COLOR_WRITE_ENABLE] = 15;
         g->raster[D3D_RS_TEXTURE_FACTOR] = UINT32_MAX;
+        g->raster[D3D_LIGHTING] = g->raster[D3D_COLOR_VERTEX] = 1;
+        g->raster[D3D_DIFFUSE_MATERIAL_SOURCE] = 1;
         for (unsigned i = 0; i < sizeof g->stages / sizeof *g->stages; ++i) {
             uint32_t *stage = g->stages[i];
             stage[D3D_STAGE_COLOR_OP] = i ? D3D_OP_DISABLE : D3D_OP_MODULATE;

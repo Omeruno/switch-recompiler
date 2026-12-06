@@ -75,6 +75,8 @@ typedef struct {
     FixedCombiner combiner;
     Surface *textures[FO_FIXED_STAGES];
     unsigned samplers;
+    float ambient_light[3], ambient_material[3], emissive_material[3], diffuse_alpha;
+    bool lit_without_normals, ambient_from_vertex, emissive_from_vertex, alpha_from_vertex;
 } FixedDraw;
 
 typedef struct {
@@ -600,7 +602,42 @@ static bool fixed_texcoord(const Game *g, unsigned stage, const uint8_t *source,
     return isfinite(out[0]) && isfinite(out[1]) && fabsf(out[0]) < 4096 && fabsf(out[1]) < 4096;
 }
 
-static bool read_vertex(const Game *g, const uint8_t *source, unsigned samplers, ClipVertex *out)
+static void prepare_lighting_without_normals(const Game *g, FixedDraw *draw)
+{
+    if (!g->raster[D3D_LIGHTING] || (g->fvf & 0x1e) != 2)
+        return;
+
+    enum { MATERIAL_COLOR1 = 1, LIGHT_DIRECTIONAL = 3 };
+    const unsigned ambient = g->raster[D3D_AMBIENT];
+    for (unsigned i = 0; i < 3; ++i)
+        draw->ambient_light[i] = ((ambient >> (16 - 8 * i)) & 255) / 255.f;
+    for (unsigned i = 0; i < sizeof g->lights / sizeof *g->lights && g->lights[i].defined; ++i) {
+        if (!g->lights[i].enabled)
+            continue;
+        const uint32_t *light = g->lights[i].values;
+        float local_ambient[3];
+        memcpy(local_ambient, light + 9, sizeof local_ambient);
+        if (light[0] != LIGHT_DIRECTIONAL) {
+            // Local ambient light requires position-dependent attenuation.
+            if (local_ambient[0] || local_ambient[1] || local_ambient[2])
+                return;
+            continue;
+        }
+        for (unsigned lane = 0; lane < 3; ++lane)
+            draw->ambient_light[lane] += local_ambient[lane];
+    }
+
+    const bool color1 = (g->fvf & 0x40) && g->raster[D3D_COLOR_VERTEX];
+    draw->ambient_from_vertex = color1 && g->raster[D3D_AMBIENT_MATERIAL_SOURCE] == MATERIAL_COLOR1;
+    draw->emissive_from_vertex = color1 && g->raster[D3D_EMISSIVE_MATERIAL_SOURCE] == MATERIAL_COLOR1;
+    draw->alpha_from_vertex = color1 && g->raster[D3D_DIFFUSE_MATERIAL_SOURCE] == MATERIAL_COLOR1;
+    memcpy(draw->ambient_material, g->material + 4, sizeof draw->ambient_material);
+    memcpy(draw->emissive_material, g->material + 12, sizeof draw->emissive_material);
+    memcpy(&draw->diffuse_alpha, g->material + 3, sizeof draw->diffuse_alpha);
+    draw->lit_without_normals = true;
+}
+
+static bool read_vertex(const Game *g, const uint8_t *source, const FixedDraw *material, ClipVertex *out)
 {
     float position[] = {0, 0, 0, 1};
     float camera[4] = {0};
@@ -637,8 +674,19 @@ static bool read_vertex(const Game *g, const uint8_t *source, unsigned samplers,
         out->position[i] = position[i];
         out->tint[i] = (tint >> (i * 8)) & 255;
     }
+    if (material->lit_without_normals) {
+        // A missing normal contributes zero to diffuse and specular lighting.
+        for (unsigned i = 0; i < 3; ++i) {
+            float vertex_color = out->tint[i] / 255.f;
+            float ambient = material->ambient_from_vertex ? vertex_color : material->ambient_material[i];
+            float emissive = material->emissive_from_vertex ? vertex_color : material->emissive_material[i];
+            out->tint[i] = fminf(1.f, fmaxf(0.f, emissive + ambient * material->ambient_light[i])) * 255.f;
+        }
+        if (!material->alpha_from_vertex)
+            out->tint[3] = fminf(1.f, fmaxf(0.f, material->diffuse_alpha)) * 255.f;
+    }
     for (unsigned stage = 0; stage < FO_FIXED_STAGES; ++stage)
-        if ((samplers & (1u << stage)) &&
+        if ((material->samplers & (1u << stage)) &&
             !fixed_texcoord(g, stage, source, offset + (colored ? 4 : 0), camera, screen, &out->uv[2 * stage]))
             return false;
     return true;
@@ -955,6 +1003,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         if (!prepare_shaders(g, &shaders))
             return false;
     } else {
+        prepare_lighting_without_normals(g, &material);
         material.samplers = fixed_combiner(&material.combiner, g->stages, g->texture_slots,
                                           g->raster[D3D_RS_TEXTURE_FACTOR]);
         for (unsigned i = 0; i < FO_FIXED_STAGES; ++i) {
@@ -1060,7 +1109,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
                 const uint8_t *vertex = vertices + row * g->stride;
                 ClipVertex *output = row_map ? &cache[row] : &v[k];
                 *output = (ClipVertex){0};
-                bool decoded = programmable ? read_program_vertex(&shaders, vertex, output) : read_vertex(g, vertex, material.samplers, output);
+                bool decoded = programmable ? read_program_vertex(&shaders, vertex, output) :
+                    read_vertex(g, vertex, &material, output);
                 entry = decoded ? 2 : 1;
 #ifdef __SWITCH__
                 if (decoded && staged) {

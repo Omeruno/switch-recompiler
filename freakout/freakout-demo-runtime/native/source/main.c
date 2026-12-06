@@ -149,8 +149,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.25 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.25.log"
+#define BUILD_NAME "FreakOut Steam 0.1.26 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.26.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

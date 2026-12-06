@@ -72,7 +72,7 @@ ifeq ($(STEAM_GPU),1)
 TARGET := FreakOutSteamGpu
 BUILD := build-steam-gpu
 APP_TITLE := FreakOut Extreme Freeride (Steam GPU test)
-APP_VERSION := 0.1.25
+APP_VERSION := 0.1.26
 CFLAGS += -DFO_STEAM_GPU_TEST=1
 endif
 endif
