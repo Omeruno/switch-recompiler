@@ -166,6 +166,10 @@ typedef struct {
     unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates, software_skin_deforms;
     uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
+    float pose_position[3], pose_right[3];
+    float pose_turn_cos;
+    unsigned pose_frame;
+    FoXboxPad pose_pad;
     D3DRect scissor;
     uint32_t clear, raster[256], samplers[16][16], stages[8][64], transforms[257][16], viewport[6];
     uint32_t stream, stream_offset, stride, indices, fvf, texture_slots[16];

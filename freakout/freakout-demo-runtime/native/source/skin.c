@@ -96,6 +96,28 @@ bool skin_constants(Game *g, void *constants, uint32_t vertex_shader)
         (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer)))
         return false;
     g->software_skin_draw = 0;
+#ifdef FO_STEAM_GPU_TEST
+    if (!g->software_skin_updates) {
+        float right[3];
+        float length_sq = 0, dot = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            g->pose_position[i] = g->software_skin_constants[i + 4][3];
+            right[i] = g->software_skin_constants[i + 4][0];
+            length_sq += right[i] * right[i];
+            dot += right[i] * g->pose_right[i];
+        }
+        g->pose_turn_cos = 1.f;
+        if (isfinite(length_sq) && length_sq > 0) {
+            float inverse_length = 1.f / sqrtf(length_sq);
+            if (g->pose_frame && g->pose_frame == g->presents)
+                g->pose_turn_cos = dot * inverse_length;
+            for (unsigned i = 0; i < 3; ++i)
+                g->pose_right[i] = right[i] * inverse_length;
+            g->pose_frame = g->presents + 1;
+            g->pose_pad = g->controller_state;
+        }
+    }
+#endif
     ++g->software_skin_updates;
     memcpy(constants, g->software_skin_constants, 64);
     memcpy((uint8_t *)constants + 12 * 16, g->software_skin_constants + 4, 48);

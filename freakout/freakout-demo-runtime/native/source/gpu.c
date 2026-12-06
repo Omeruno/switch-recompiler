@@ -9,7 +9,7 @@
 enum {
     COMMAND_BYTES = 1024 * 1024, UPLOAD_BYTES = 16 * 1024 * 1024,
     MAX_GPU_TEXTURES = MAX_TEXTURES + MAX_SURFACES, SAMPLER_COUNT = 3 * 3 * 2 * 2 * 3,
-    HD_WIDTH = 1280, HD_HEIGHT = 720, FRAME_COUNT = 2, GEOMETRY_CACHE_SIZE = 256,
+    HD_WIDTH = 1280, HD_HEIGHT = 720, FRAME_COUNT = 2, GEOMETRY_CACHE_SIZE = 256, TEXTURE_CACHE_SIZE = 1024,
 };
 static const uint32_t upload_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
 
@@ -65,6 +65,7 @@ struct NativeGpu {
     bool target_initialized;
     DkShader programs[COUNT(gpu_programs)];
     GpuTexture textures[MAX_GPU_TEXTURES];
+    unsigned texture_cache[TEXTURE_CACHE_SIZE];
     GpuGeometryUpload geometry[GEOMETRY_CACHE_SIZE];
     GpuDepth offscreen_depth[MAX_SURFACES];
     const DkImage *target_color, *target_depth;
@@ -681,21 +682,28 @@ static int texture(Game *game, const Surface *source, bool as_target)
     bool compressed = format != DkImageFormat_None;
     if (!compressed)
         format = DkImageFormat_RGBA8_Unorm;
-    unsigned i, available = MAX_GPU_TEXTURES;
-    for (i = 0; i < MAX_GPU_TEXTURES; ++i) {
-        if (gpu->textures[i].surface == source)
-            break;
-        if (!gpu->textures[i].surface && available == MAX_GPU_TEXTURES)
-            available = i;
+    uintptr_t key = (uintptr_t)source >> 3;
+    unsigned *cached = &gpu->texture_cache[(key ^ (key >> 10)) & (TEXTURE_CACHE_SIZE - 1)];
+    unsigned i = *cached;
+    if (!i || gpu->textures[--i].surface != source) {
+        unsigned available = MAX_GPU_TEXTURES;
+        for (i = 0; i < MAX_GPU_TEXTURES; ++i) {
+            if (gpu->textures[i].surface == source)
+                break;
+            if (!gpu->textures[i].surface && available == MAX_GPU_TEXTURES)
+                available = i;
+        }
+        if (i == MAX_GPU_TEXTURES)
+            i = available;
     }
-    if (i == MAX_GPU_TEXTURES)
-        i = available;
     if (i == MAX_GPU_TEXTURES)
         return -1;
     GpuTexture *entry = &gpu->textures[i];
     if (entry->surface == source && (entry->rendered ||
-        (source->gpu_generation && entry->checked_generation == game->texture_generation)))
+        (source->gpu_generation && entry->checked_generation == game->texture_generation))) {
+        *cached = i + 1;
         return i;
+    }
     if (!as_target && !source->gpu_generation)
         return -1;
     bool target = (source->usage & 1) != 0;
@@ -742,6 +750,7 @@ static int texture(Game *game, const Surface *source, bool as_target)
     if (changed)
         dkCmdBufBarrier(gpu->commands, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
     entry->checked_generation = game->texture_generation;
+    *cached = i + 1;
     return i;
 }
 
@@ -954,11 +963,11 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     if (!pixel_uniforms)
         return false;
     unsigned vertex_offset = align_up(pixel_size, DK_UNIFORM_BUF_ALIGNMENT);
-    struct {
+    typedef struct {
         ShaderVec registers[256];
         uint32_t flags[4];
-    } vertex_uniforms;
-    unsigned uniform_bytes = align_up(sizeof vertex_uniforms, DK_UNIFORM_BUF_ALIGNMENT);
+    } VertexUniforms;
+    unsigned uniform_bytes = align_up(sizeof(VertexUniforms), DK_UNIFORM_BUF_ALIGNMENT);
     unsigned constants_size = vertex_offset + (native_vertex ? uniform_bytes : 0);
 
     GpuGeometryUpload *slot = native_vertex ? geometry_slot(gpu, geometry) : NULL;
@@ -986,10 +995,10 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     }
     memcpy(upload + constants_offset, pixel_uniforms, pixel_size);
     if (native_vertex) {
-        memcpy(vertex_uniforms.registers, geometry->vertex_constants, sizeof vertex_uniforms.registers);
-        vertex_uniforms.flags[0] = geometry->software_skin;
-        vertex_uniforms.flags[1] = vertex_uniforms.flags[2] = vertex_uniforms.flags[3] = 0;
-        memcpy(upload + constants_offset + vertex_offset, &vertex_uniforms, sizeof vertex_uniforms);
+        VertexUniforms *uniforms = (VertexUniforms *)(upload + constants_offset + vertex_offset);
+        memcpy(uniforms->registers, geometry->vertex_constants, sizeof uniforms->registers);
+        uniforms->flags[0] = geometry->software_skin;
+        uniforms->flags[1] = uniforms->flags[2] = uniforms->flags[3] = 0;
     }
     DkGpuAddr upload_address = dkMemBlockGetGpuAddr(gpu->upload);
     DkGpuAddr address = upload_address + stream_offset;

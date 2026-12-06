@@ -46,6 +46,9 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     unsigned posed_min = UINT32_MAX, posed_max = 0;
     unsigned deformed_min = UINT32_MAX, deformed_max = 0;
     bool seen_skinning = false;
+#ifdef FO_STEAM_GPU_TEST
+    unsigned last_pose_sample = 0;
+#endif
     while (!limit || g->presents < limit) {
         if (poll && !(progress % 256)) {
             uint64_t input_start = native_now_ns();
@@ -88,6 +91,17 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             over_budget += frame_ns[frame] > 33333334;
             last_frame = now;
 #ifdef FO_STEAM_GPU_TEST
+            bool sharp_turn = g->pose_turn_cos < 0.8660254f;
+            if (posed && g->pose_frame == g->presents && (g->presents % 120 == 0 ||
+                           (sharp_turn && (!last_pose_sample || g->presents - last_pose_sample >= 30)))) {
+                fprintf(log, "Pose at Present #%u: world %.3f,%.3f,%.3f right %.4f,%.4f,%.4f previous dot %.4f, "
+                             "sticks %d,%d %d,%d, buttons %04x, %.1f ms frame\n",
+                        g->presents, g->pose_position[0], g->pose_position[1], g->pose_position[2],
+                        g->pose_right[0], g->pose_right[1], g->pose_right[2], g->pose_turn_cos,
+                        g->pose_pad.lx, g->pose_pad.ly, g->pose_pad.rx, g->pose_pad.ry,
+                        (unsigned)g->pose_pad.buttons, frame_ns[frame] / 1e6);
+                last_pose_sample = g->presents;
+            }
             if (g->sample_cpu) {
                 fprintf(log, "CPU sample at Present #%u: %.2f ms translated x86, %.2f ms native imports including render setup\n",
                         g->presents, g->sampled_guest_ns / 1e6, g->sampled_import_ns / 1e6);
@@ -149,8 +163,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.26 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.26.log"
+#define BUILD_NAME "FreakOut Steam 0.1.27 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.27.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

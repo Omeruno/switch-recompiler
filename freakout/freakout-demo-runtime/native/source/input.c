@@ -174,8 +174,8 @@ static bool controller_state(Game *g, unsigned bytes, uint32_t address)
     for (unsigned i = 0; i < sizeof axes / sizeof *axes; i++)
         state[i] = axis_value(g, i, axes[i]);
     // The Steam game's older controller decoder reads the right stick from Rz and slider 0.
-    state[5] = pad->rx + 32768;
-    state[6] = right_y + 32768;
+    state[5] = state[3];
+    state[6] = state[4];
     state[8] = fo_pad_pov(pad);
     state[9] = state[10] = state[11] = UINT32_MAX;
     static const uint16_t buttons[] = {
