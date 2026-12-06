@@ -91,15 +91,16 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             over_budget += frame_ns[frame] > 33333334;
             last_frame = now;
 #ifdef FO_STEAM_GPU_TEST
-            bool sharp_turn = g->pose_turn_cos < 0.8660254f;
+            bool sharp_turn = g->pose_axis_cos[0] < 0.9659258f || g->pose_axis_cos[1] < 0.9659258f ||
+                              g->pose_axis_cos[2] < 0.9659258f;
             if (posed && g->pose_frame == g->presents && (g->presents % 120 == 0 ||
                            (sharp_turn && (!last_pose_sample || g->presents - last_pose_sample >= 30)))) {
-                fprintf(log, "Pose at Present #%u: world %.3f,%.3f,%.3f right %.4f,%.4f,%.4f previous dot %.4f, "
-                             "sticks %d,%d %d,%d, buttons %04x, %.1f ms frame\n",
+                fprintf(log, "Pose at Present #%u: world %.3f,%.3f,%.3f axis dots %.4f,%.4f,%.4f, "
+                             "sticks %d,%d %d,%d, buttons %04x, %.1f ms guest delta, %.1f ms frame\n",
                         g->presents, g->pose_position[0], g->pose_position[1], g->pose_position[2],
-                        g->pose_right[0], g->pose_right[1], g->pose_right[2], g->pose_turn_cos,
+                        g->pose_axis_cos[0], g->pose_axis_cos[1], g->pose_axis_cos[2],
                         g->pose_pad.lx, g->pose_pad.ly, g->pose_pad.rx, g->pose_pad.ry,
-                        (unsigned)g->pose_pad.buttons, frame_ns[frame] / 1e6);
+                        (unsigned)g->pose_pad.buttons, (double)g->pose_guest_delta * 1000, frame_ns[frame] / 1e6);
                 last_pose_sample = g->presents;
             }
             if (g->sample_cpu) {
@@ -163,8 +164,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.27 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.27.log"
+#define BUILD_NAME "FreakOut Steam 0.1.28 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.28.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -283,6 +284,7 @@ int main(void)
 #ifdef FO_STEAM_GPU_TEST
         game->gpu_vertex_programs = !(launch_buttons & HidNpadButton_ZL);
         game->realtime_guest_clock = !(launch_buttons & HidNpadButton_ZR);
+        game->prefer_720p = use_gpu && !(launch_buttons & HidNpadButton_Y);
 #else
         game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
 #endif
@@ -434,6 +436,8 @@ int main(int argc, char **argv)
     game->controller_enabled = FO_STEAM_EDITION && (!direct_input || !strcmp(direct_input, "1"));
     const char *realtime = getenv("FREAKOUT_REALTIME");
     game->realtime_guest_clock = realtime && !strcmp(realtime, "1");
+    const char *prefer_720p = getenv("FREAKOUT_720P");
+    game->prefer_720p = FO_STEAM_EDITION && prefer_720p && !strcmp(prefer_720p, "1");
     Script script = {.fp = argc >= 5 ? fopen(argv[4], "r") : NULL};
     if (argc >= 5 && !script.fp) {
         free(game);

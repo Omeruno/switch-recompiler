@@ -121,7 +121,7 @@ typedef struct {
     char *pending_save[MAX_FILES], *save_path[MAX_FILES];
     bool archive_file[MAX_FILES];
     unsigned archive_reads, uploads;
-    bool resource_spill_reported, realtime_guest_clock;
+    bool resource_spill_reported, realtime_guest_clock, prefer_720p;
     uint64_t guest_clock_start_ns;
     struct Search *searches[MAX_SEARCHES];
     unsigned sound_driver, sound_output, sound_error;
@@ -166,8 +166,8 @@ typedef struct {
     unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates, software_skin_deforms;
     uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
-    float pose_position[3], pose_right[3];
-    float pose_turn_cos;
+    float pose_position[3], pose_axes[3][3];
+    float pose_axis_cos[3], pose_guest_delta;
     unsigned pose_frame;
     FoXboxPad pose_pad;
     D3DRect scissor;

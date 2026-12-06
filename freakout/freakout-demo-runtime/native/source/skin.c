@@ -98,24 +98,34 @@ bool skin_constants(Game *g, void *constants, uint32_t vertex_shader)
     g->software_skin_draw = 0;
 #ifdef FO_STEAM_GPU_TEST
     if (!g->software_skin_updates) {
-        float right[3];
-        float length_sq = 0, dot = 0;
-        for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned i = 0; i < 3; ++i)
             g->pose_position[i] = g->software_skin_constants[i + 4][3];
-            right[i] = g->software_skin_constants[i + 4][0];
-            length_sq += right[i] * right[i];
-            dot += right[i] * g->pose_right[i];
-        }
-        g->pose_turn_cos = 1.f;
-        if (isfinite(length_sq) && length_sq > 0) {
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            float direction[3], length_sq = 0, dot = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                direction[i] = g->software_skin_constants[i + 4][axis];
+                length_sq += direction[i] * direction[i];
+                dot += direction[i] * g->pose_axes[axis][i];
+            }
+            g->pose_axis_cos[axis] = 1.f;
+            if (!isfinite(length_sq) || length_sq <= 0) {
+                memset(g->pose_axes[axis], 0, sizeof g->pose_axes[axis]);
+                continue;
+            }
             float inverse_length = 1.f / sqrtf(length_sq);
-            if (g->pose_frame && g->pose_frame == g->presents)
-                g->pose_turn_cos = dot * inverse_length;
+            if (g->pose_frame && g->pose_frame == g->presents &&
+                (g->pose_axes[axis][0] || g->pose_axes[axis][1] || g->pose_axes[axis][2]))
+                g->pose_axis_cos[axis] = dot * inverse_length;
             for (unsigned i = 0; i < 3; ++i)
-                g->pose_right[i] = right[i] * inverse_length;
-            g->pose_frame = g->presents + 1;
-            g->pose_pad = g->controller_state;
+                g->pose_axes[axis][i] = direction[i] * inverse_length;
         }
+        g->pose_frame = g->presents + 1;
+        g->pose_pad = g->controller_state;
+        // Steam's frame timer saves the unclamped delta in the app object at +0x8c.
+        uint32_t app, delta;
+        g->pose_guest_delta = 0.f;
+        if (FO_STEAM_EDITION && word(g, 0x7016ac, &app) && app && word(g, app + 0x8c, &delta))
+            memcpy(&g->pose_guest_delta, &delta, sizeof delta);
     }
 #endif
     ++g->software_skin_updates;

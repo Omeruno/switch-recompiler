@@ -74,6 +74,8 @@ struct NativeGpu {
     unsigned scene_x, scene_y, scene_width, scene_height;
     unsigned arena, cursor, upload_epoch, submitted_draws, frames, vertex_shader_draws;
     unsigned offscreen_draws, synchronous_submits;
+    unsigned main_depth_draws, main_color_clears;
+    uint32_t main_clear_color;
 #ifdef FO_STEAM_GPU_TEST
     bool vertex_program_seen[COUNT(gpu_programs)];
 #endif
@@ -417,6 +419,10 @@ void gpu_clear(Game *game, const D3DRect *rect, unsigned flags, uint32_t color, 
     if (partial)
         dkCmdBufSetScissors(commands, 0, &scissor, 1);
     if (flags & D3D_CLEAR_COLOR) {
+        if (gpu->target_color == &gpu->color) {
+            gpu->main_clear_color = color;
+            ++gpu->main_color_clears;
+        }
         float rgba[] = {(color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f,
                         (color & 255) / 255.f, (color >> 24) / 255.f};
         dkCmdBufClearColor(commands, 0, DkColorMask_RGBA, rgba);
@@ -568,12 +574,16 @@ bool gpu_present(Game *game)
     begin(gpu);
     if (gpu->frames == 1 || !(gpu->frames % 30))
         fprintf(game->log, "Live deko3d frame #%u: %u draws (%u with GPU vertex shading), 1280x720 swapchain, "
-                "%u offscreen draws, %u synchronous submits\n",
+                "%u offscreen draws, %u synchronous submits, %u depth-tested backbuffer draws, %u backbuffer color clears (last %08x)\n",
                 game->presents, gpu->submitted_draws, gpu->vertex_shader_draws,
-                gpu->offscreen_draws, gpu->synchronous_submits);
+                gpu->offscreen_draws, gpu->synchronous_submits, gpu->main_depth_draws,
+                gpu->main_color_clears, gpu->main_clear_color);
     gpu->submitted_draws = 0;
     gpu->vertex_shader_draws = 0;
     gpu->offscreen_draws = 0;
+    gpu->main_depth_draws = 0;
+    gpu->main_color_clears = 0;
+    gpu->main_clear_color = 0;
     gpu->synchronous_submits = 0;
     return true;
 }
@@ -1141,6 +1151,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     gpu->expanded_bytes += expanded * sizeof(GpuVertex);
     ++gpu->submitted_draws;
     gpu->offscreen_draws += !main_target;
+    gpu->main_depth_draws += main_target && depth.depthTestEnable;
     return true;
 }
 #endif

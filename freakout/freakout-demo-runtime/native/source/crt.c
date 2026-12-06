@@ -103,6 +103,48 @@ static int replace_save(const char *pending, const char *path)
     return 0;
 }
 
+static FILE *settings_720p(FILE *original, void **memory)
+{
+    char source[4096];
+    size_t bytes = fread(source, 1, sizeof source - 1, original);
+    bool complete = feof(original) && !ferror(original);
+    rewind(original);
+    if (!complete)
+        return original;
+    source[bytes] = 0;
+    char *settings = malloc(bytes + sizeof "width 1280\nheight 720\n");
+    if (!settings)
+        return original;
+
+    char *next = settings;
+    for (const char *line = source, *end; *line; line = end) {
+        end = strchr(line, '\n');
+        end = end ? end + 1 : line + strlen(line);
+        const char *replacement = NULL;
+        const char *key = line + strspn(line, " \t");
+        size_t key_length = strcspn(key, " \t\r\n");
+        if (key_length == 5 && !memcmp(key, "width", 5))
+            replacement = "width 1280\n";
+        else if (key_length == 6 && !memcmp(key, "height", 6))
+            replacement = "height 720\n";
+        size_t length = replacement ? strlen(replacement) : (size_t)(end - line);
+        if ((size_t)(next - settings) + length > bytes + sizeof "width 1280\nheight 720\n") {
+            free(settings);
+            return original;
+        }
+        memcpy(next, replacement ? replacement : line, length);
+        next += length;
+    }
+    FILE *override = next == settings ? NULL : fmemopen(settings, next - settings, "rb");
+    if (!override) {
+        free(settings);
+        return original;
+    }
+    fclose(original);
+    *memory = settings;
+    return override;
+}
+
 static bool open_file(Game *g, uint32_t name, uint32_t mode)
 {
     const char *filename = str(name), *method = str(mode);
@@ -132,6 +174,8 @@ static bool open_file(Game *g, uint32_t name, uint32_t mode)
         errno = ENOENT;
         file = open_asset(g, filename);
         int error = errno;
+        if (file && g->prefer_720p && !strcasecmp(filename, "config.cfg"))
+            file = settings_720p(file, &memory);
         bool recovered = false;
         if (!file && errno == ENOENT && eligible) {
             char backup[64];

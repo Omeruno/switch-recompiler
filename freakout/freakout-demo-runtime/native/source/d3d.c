@@ -33,6 +33,7 @@ static void reset_viewport(Game *g, const Surface *surface)
 
 static bool root(Game *g, const char *name)
 {
+    static const unsigned adapter_sizes[][2] = {{FO_ADAPTER_WIDTH, FO_ADAPTER_HEIGHT}, {1280, 720}};
     if (arg(g, 0) != g->d3d)
         return false;
     uint32_t adapter = arg(g, 1), param = arg(g, 2);
@@ -54,15 +55,19 @@ static bool root(Game *g, const char *name)
         caps(arg(g, 3), adapter, param);
         return result(g, adapter || param != 1 ? NOT_AVAILABLE : S_OK, 16);
     }
+    unsigned mode_count = FO_STEAM_EDITION && FO_ADAPTER_WIDTH != 1280 ? 2 : 1;
     if (IS("GetAdapterModeCount"))
-        return result(g, !adapter && (param == 21 || param == 22), 12);
+        return result(g, !adapter && (param == 21 || param == 22) ? mode_count : 0, 12);
     if (IS("EnumAdapterModes") || IS("GetAdapterDisplayMode")) {
         bool display = IS("GetAdapterDisplayMode");
-        uint32_t mode[] = {FO_ADAPTER_WIDTH, FO_ADAPTER_HEIGHT, FO_ADAPTER_REFRESH,
-                           display ? FO_ADAPTER_FORMAT : param};
-        if (adapter || (!display && ((param != 21 && param != 22) || arg(g, 3))))
+        unsigned index = display ? 0 : arg(g, 3);
+        uint32_t output = display ? param : arg(g, 4);
+        if (adapter || !output || !game_bytes(g, output, 4 * sizeof(uint32_t)) ||
+            (!display && ((param != 21 && param != 22) || index >= mode_count)))
             return result(g, INVALID_CALL, display ? 12 : 20);
-        memcpy(guest_pointer(display ? param : arg(g, 4)), mode, sizeof mode);
+        uint32_t mode[] = {adapter_sizes[index][0], adapter_sizes[index][1], FO_ADAPTER_REFRESH,
+                           display ? FO_ADAPTER_FORMAT : param};
+        memcpy(guest_pointer(output), mode, sizeof mode);
         return result(g, S_OK, display ? 12 : 20);
     }
     if (IS("CheckDeviceType") || IS("CheckDeviceFormat") || IS("CheckDepthStencilMatch") ||
