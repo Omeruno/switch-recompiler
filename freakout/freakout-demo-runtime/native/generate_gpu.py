@@ -21,11 +21,62 @@ def passthrough():
     return '\n'.join((*lines, '}'))
 
 
-def fixed(textured):
-    return '\n'.join(('#version 460', 'layout(location=0) in vec4 tint;',
-                     'layout(location=2) in vec4 uv;', 'layout(location=0) out vec4 color;',
-                     'layout(binding=0) uniform sampler2D image;' if textured else '',
-                     'void main() { color = ' + ('texture(image, uv.xy) * tint;' if textured else 'tint;') + ' }'))
+def fixed():
+    return """#version 460
+layout(location=0) in vec4 tint;
+layout(location=2) in vec4 uv;
+layout(location=0) out vec4 color;
+layout(binding=0) uniform sampler2D image0;
+layout(binding=1) uniform sampler2D image1;
+layout(std140,binding=0) uniform Combiner {
+    uvec4 stage[2];
+    vec4 factor;
+};
+
+vec4 argument(uint mode, vec4 current, vec4 texel)
+{
+    vec4 value = current;
+    switch (mode & 15u) {
+    case 0u: value = tint; break;
+    case 2u: value = texel; break;
+    case 3u: value = factor; break;
+    }
+    if ((mode & 32u) != 0u) value = value.aaaa;
+    if ((mode & 16u) != 0u) value = 1.0 - value;
+    return value;
+}
+
+vec4 combine(uint code, vec4 current, vec4 texel)
+{
+    vec4 first = argument(code >> 8u, current, texel);
+    vec4 second = argument(code >> 16u, current, texel);
+    switch (code & 255u) {
+    case 2u: return first;
+    case 3u: return second;
+    case 4u: return first * second;
+    case 5u: return 2.0 * first * second;
+    case 6u: return 4.0 * first * second;
+    case 7u: return first + second;
+    default: return current;
+    }
+}
+
+vec4 apply_stage(uvec4 state, vec4 current, vec4 texel)
+{
+    return clamp(vec4(combine(state.x, current, texel).rgb,
+                      combine(state.y, current, texel).a), 0.0, 1.0);
+}
+
+void main()
+{
+    vec4 current = tint;
+    if (stage[0].x != 0u)
+        current = apply_stage(stage[0], current, stage[0].z != 0u ? texture(image0, uv.xy) : vec4(1.0));
+    if (stage[1].x != 0u)
+        current = apply_stage(stage[1], current, stage[1].z != 0u ? texture(image1, uv.zw) : vec4(1.0));
+    color = current;
+}
+"""
 
 
 def compile_program(uam, temporary, stage, code):
@@ -42,7 +93,7 @@ def generate(assets, output, uam):
     shader_dir = assets / 'Data/Common/Shaders/DX9'
     shaders = [path for path in sorted(shader_dir.iterdir()) if path.suffix.lower() in ('.vsh', '.psh')]
     programs = [(-3, 'passthrough', 'vert', passthrough()),
-                (-2, 'solid', 'frag', fixed(False)), (-1, 'textured', 'frag', fixed(True))]
+                (-1, 'fixed-function combiner', 'frag', fixed())]
     for i, path in enumerate(shaders):
         shader = assemble(path.read_text(encoding='latin1'))
         if shader.kind == 'v':
@@ -59,7 +110,7 @@ def generate(assets, output, uam):
             declarations.append(f'static const uint8_t gpu_code_{i}[] = {{\n    {data}\n}};')
             catalog.append(f'    {{{source}, {json.dumps(name)}, gpu_code_{i}, sizeof gpu_code_{i}}},')
     output.write_text('\n'.join((*declarations, 'static const GpuCode gpu_programs[] = {', *catalog, '};', '')))
-    print(f'Compiled {len(programs) - 3} DX9 programs and three built-in programs.')
+    print(f'Compiled {len(programs) - 2} DX9 programs and two built-in programs.')
 
 
 if __name__ == '__main__':

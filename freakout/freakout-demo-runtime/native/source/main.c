@@ -43,6 +43,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     uint64_t audio_ns = 0, presentation_ns = 0, input_ns = 0;
     uint64_t frame_ns[30];
     unsigned over_budget = 0, sample_calls = 0;
+    unsigned posed_min = UINT32_MAX, posed_max = 0;
+    bool seen_skinning = false;
     while (!limit || g->presents < limit) {
         if (poll && !(progress % 256)) {
             uint64_t input_start = native_now_ns();
@@ -68,6 +70,12 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             }
             uint64_t now = native_now_ns();
             presentation_ns += now - presentation_start;
+            unsigned posed = g->software_skin_updates;
+            g->software_skin_updates = 0;
+            if (posed < posed_min)
+                posed_min = posed;
+            if (posed > posed_max)
+                posed_max = posed;
             unsigned frame = (g->presents - 1) % 30;
             frame_ns[frame] = now - last_frame;
             over_budget += frame_ns[frame] > 33333334;
@@ -91,6 +99,12 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                         width, height, frame_ns[28] / 1e6, frame_ns[29] / 1e6, over_budget,
                         audio_ns / 30000000.0, presentation_ns / 30000000.0,
                         guest / 30000000.0, input_ns / 30000000.0, (g->calls - sample_calls) / 30);
+                seen_skinning |= posed_max != 0;
+                if (seen_skinning)
+                    fprintf(log, "Software skin matrices at Present #%u: %u-%u updates per frame\n",
+                            g->presents, posed_min, posed_max);
+                posed_min = UINT32_MAX;
+                posed_max = 0;
                 fflush(log);
                 sample_start = now;
                 sample_render = g->render_ns;
@@ -118,8 +132,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.22 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.22.log"
+#define BUILD_NAME "FreakOut Steam 0.1.23 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.23.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

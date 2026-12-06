@@ -916,7 +916,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     if (!geometry->count)
         return true;
     struct NativeGpu *gpu = game->gpu;
-    int source = game->pixel_shader ? program_source_index(game, game->pixel_shader) : textures[0] ? -1 : -2;
+    int source = game->pixel_shader ? program_source_index(game, game->pixel_shader) : -1;
     if (game->pixel_shader && source < 0)
         return false;
     unsigned fragment_program = gpu_program(source);
@@ -950,7 +950,10 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     unsigned index_bytes = geometry->index_size ? geometry->index_count * sizeof(uint16_t) : 0;
     unsigned index_offset = align_up(bytes, DK_UNIFORM_BUF_ALIGNMENT);
     unsigned geometry_size = align_up(index_offset + index_bytes, DK_UNIFORM_BUF_ALIGNMENT);
-    unsigned pixel_size = game->pixel_shader ? sizeof game->pixel_constants : 0;
+    unsigned pixel_size = game->pixel_shader ? sizeof game->pixel_constants : sizeof(FixedCombiner);
+    const void *pixel_uniforms = game->pixel_shader ? (const void *)game->pixel_constants : geometry->combiner;
+    if (!pixel_uniforms)
+        return false;
     unsigned vertex_offset = align_up(pixel_size, DK_UNIFORM_BUF_ALIGNMENT);
     struct {
         ShaderVec registers[256];
@@ -982,8 +985,7 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
             };
         }
     }
-    if (pixel_size)
-        memcpy(upload + constants_offset, game->pixel_constants, pixel_size);
+    memcpy(upload + constants_offset, pixel_uniforms, pixel_size);
     if (native_vertex) {
         memcpy(vertex_uniforms.registers, geometry->vertex_constants, sizeof vertex_uniforms.registers);
         vertex_uniforms.flags[0] = geometry->software_skin;
@@ -995,8 +997,8 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     DkCmdBuf commands = gpu->commands;
     const DkShader *programs[] = {&gpu->programs[vertex_program], &gpu->programs[fragment_program]};
     dkCmdBufBindShaders(commands, DkStageFlag_GraphicsMask, programs, 2);
-    if (game->pixel_shader)
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, upload_address + constants_offset, pixel_size);
+    dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, upload_address + constants_offset,
+                             align_up(pixel_size, DK_UNIFORM_BUF_ALIGNMENT));
     if (native_vertex)
         dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, upload_address + constants_offset + vertex_offset, uniform_bytes);
     if (sampler_mask)

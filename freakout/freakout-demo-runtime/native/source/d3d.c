@@ -1,3 +1,4 @@
+#include "combiner.h"
 #include "game.h"
 #include "gpu.h"
 #include <stdlib.h>
@@ -102,6 +103,16 @@ static bool root(Game *g, const char *name)
         g->raster[D3D_BLEND_OP] = g->raster[D3D_BLEND_OP_ALPHA] = 1;
         g->raster[D3D_BLEND_FACTOR] = UINT32_MAX;
         g->raster[D3D_COLOR_WRITE_ENABLE] = 15;
+        g->raster[D3D_RS_TEXTURE_FACTOR] = UINT32_MAX;
+        for (unsigned i = 0; i < sizeof g->stages / sizeof *g->stages; ++i) {
+            uint32_t *stage = g->stages[i];
+            stage[D3D_STAGE_COLOR_OP] = i ? D3D_OP_DISABLE : D3D_OP_MODULATE;
+            stage[D3D_STAGE_ALPHA_OP] = i ? D3D_OP_DISABLE : D3D_OP_SELECT1;
+            stage[D3D_STAGE_COLOR_ARG1] = stage[D3D_STAGE_ALPHA_ARG1] = D3D_ARG_TEXTURE;
+            stage[D3D_STAGE_COLOR_ARG2] = stage[D3D_STAGE_ALPHA_ARG2] = D3D_ARG_CURRENT;
+            stage[D3D_STAGE_TEXCOORD] = i;
+            stage[D3D_STAGE_RESULT] = D3D_ARG_CURRENT;
+        }
         reset_viewport(g, &g->back);
         ++g->back.refs;
         if (g->depth_buffer)

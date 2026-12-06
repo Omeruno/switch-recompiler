@@ -94,6 +94,7 @@ bool skin_constants(Game *g, void *constants, uint32_t vertex_shader)
         (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer)))
         return false;
     g->software_skin_draw = 0;
+    ++g->software_skin_updates;
     memcpy(constants, g->software_skin_constants, 64);
     memcpy((uint8_t *)constants + 12 * 16, g->software_skin_constants + 4, 48);
     if (g->program_draws < 8)

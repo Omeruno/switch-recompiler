@@ -156,7 +156,7 @@ typedef struct {
     Program programs[MAX_PROGRAMS];
     uint32_t declaration, vertex_shader, pixel_shader;
     uint32_t vertex_constants[256][4], pixel_constants[32][4];
-    unsigned deformed_frame, deformed_count, software_skin_draw;
+    unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates;
     uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
     D3DRect scissor;

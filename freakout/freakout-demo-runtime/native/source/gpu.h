@@ -3,6 +3,7 @@
 
 #include "game.h"
 #include "shader.h"
+#include "combiner.h"
 
 typedef struct {
     uint16_t offset;
@@ -21,6 +22,7 @@ typedef struct {
     uint64_t vertex_revision, index_revision;
     unsigned count, stride, index_count, index_size, primitive, minimum;
     const VertexAttribute *attributes;
+    const FixedCombiner *combiner;
     const ShaderVec *vertex_constants;
     bool software_skin;
 } GpuGeometry;

@@ -1,12 +1,13 @@
 #include "game.h"
+#include "combiner.h"
 #include "shader.h"
 #include "gpu.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { float position[4], u, v, tint[4]; ShaderVaryings varying; } ClipVertex;
-typedef struct { float x, y, z, inv_w, u, v, tint[4]; ShaderVaryings varying; } Vertex;
+typedef struct { float position[4], uv[4], tint[4]; ShaderVaryings varying; } ClipVertex;
+typedef struct { float x, y, z, inv_w, uv[4], tint[4]; ShaderVaryings varying; } Vertex;
 
 struct RenderScratch {
     void *cache;
@@ -56,7 +57,7 @@ static void stage_vertex(GpuVertex *vertex, const ClipVertex *source, bool progr
     vertex->varying = (ShaderVaryings){0};
     for (unsigned lane = 0; lane < 4; ++lane)
         vertex->varying.value[0][lane] = source->tint[lane] / 255.f;
-    vertex->varying.value[2] = (ShaderVec){source->u, source->v, 0, 1};
+    memcpy(&vertex->varying.value[2], source->uv, sizeof source->uv);
 }
 #endif
 
@@ -68,6 +69,12 @@ typedef struct {
     unsigned fragments;
     bool software_skin;
 } ShaderDraw;
+
+typedef struct {
+    FixedCombiner combiner;
+    Surface *textures[FO_FIXED_STAGES];
+    unsigned samplers;
+} FixedDraw;
 
 typedef struct {
     Surface *surface, *depth_surface;
@@ -411,10 +418,11 @@ static Surface *texture_at(Game *g, unsigned slot)
 }
 
 #ifdef __SWITCH__
-static bool decode_draw_textures(Game *g, Surface *fixed, const ShaderDraw *draw)
+static bool decode_draw_textures(Game *g, const FixedDraw *fixed, const ShaderDraw *draw)
 {
-    if (fixed)
-        return ensure_decoded_texture(g, fixed);
+    for (unsigned i = 0; i < FO_FIXED_STAGES; ++i)
+        if (fixed->textures[i] && !ensure_decoded_texture(g, fixed->textures[i]))
+            return false;
     for (unsigned i = 0; i < 16; ++i)
         if (draw->textures[i] && !texture_at(g, i))
             return false;
@@ -536,14 +544,71 @@ static void transform(float vertex[4], const uint32_t *state)
     memcpy(vertex, result, sizeof result);
 }
 
-static bool read_vertex(const Game *g, const uint8_t *source, ClipVertex *out)
+static void transform_normal(float normal[4], const uint32_t *state)
 {
-    float position[] = {0, 0, 0, 1}, uv[] = {0, 0, 1, 0};
+    float m[16];
+    memcpy(m, state, sizeof m);
+    const float adjugate[3][3] = {
+        {m[5]*m[10]-m[6]*m[9], m[6]*m[8]-m[4]*m[10], m[4]*m[9]-m[5]*m[8]},
+        {m[2]*m[9]-m[1]*m[10], m[0]*m[10]-m[2]*m[8], m[1]*m[8]-m[0]*m[9]},
+        {m[1]*m[6]-m[2]*m[5], m[2]*m[4]-m[0]*m[6], m[0]*m[5]-m[1]*m[4]},
+    };
+    float determinant = m[0]*adjugate[0][0] + m[1]*adjugate[0][1] + m[2]*adjugate[0][2];
+    if (fabsf(determinant) < 1e-12f)
+        return;
+    float transformed[3];
+    for (unsigned i = 0; i < 3; ++i)
+        transformed[i] = (normal[0]*adjugate[0][i] + normal[1]*adjugate[1][i] +
+                          normal[2]*adjugate[2][i]) / determinant;
+    memcpy(normal, transformed, sizeof transformed);
+}
+
+static float dot3(const float a[4], const float b[4])
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+static bool fixed_texcoord(const Game *g, unsigned stage, const uint8_t *source, unsigned offset,
+                           const float camera[4], bool screen, float out[2])
+{
+    enum { PASSTHROUGH, CAMERA_NORMAL, CAMERA_POSITION, CAMERA_REFLECTION };
+    unsigned input = g->stages[stage][D3D_STAGE_TEXCOORD] >> 16;
+    float coord[4] = {0, 0, 1, 0};
+    if (screen || input == PASSTHROUGH) {
+        memcpy(coord, source + offset, 8);
+    } else if (input == CAMERA_POSITION) {
+        memcpy(coord, camera, sizeof coord);
+    } else if ((input == CAMERA_NORMAL || input == CAMERA_REFLECTION) && (g->fvf & 0x10)) {
+        memcpy(coord, source + 12, 12);
+        transform_normal(coord, g->transforms[256]);
+        transform_normal(coord, g->transforms[2]);
+        float normal_length = sqrtf(dot3(coord, coord));
+        if (normal_length > 0 && (input == CAMERA_REFLECTION || g->raster[143]))
+            for (unsigned i = 0; i < 3; ++i)
+                coord[i] /= normal_length;
+        if (input == CAMERA_REFLECTION) {
+            float distance = sqrtf(dot3(camera, camera));
+            float projection = 2.f * dot3(camera, coord);
+            if (distance > 0)
+                for (unsigned i = 0; i < 3; ++i)
+                    coord[i] = (camera[i] - projection * coord[i]) / distance;
+        }
+        coord[3] = 1.f;
+    }
+    if (g->stages[stage][D3D_STAGE_TRANSFORM] == 2)
+        transform(coord, g->transforms[16 + stage]);
+    memcpy(out, coord, 2 * sizeof(float));
+    return isfinite(out[0]) && isfinite(out[1]) && fabsf(out[0]) < 4096 && fabsf(out[1]) < 4096;
+}
+
+static bool read_vertex(const Game *g, const uint8_t *source, unsigned samplers, ClipVertex *out)
+{
+    float position[] = {0, 0, 0, 1};
+    float camera[4] = {0};
     memcpy(position, source, 12);
     bool colored = (g->fvf & 0x40) != 0;
     bool screen = (g->fvf & 0x0e) == 4;
     unsigned offset = screen ? 16 : (g->fvf & 0x10) ? 24 : 12;
-    memcpy(uv, source + offset + (colored ? 4 : 0), 8);
     uint32_t tint = UINT32_MAX;
     if (colored) {
         uint32_t argb;
@@ -564,32 +629,20 @@ static bool read_vertex(const Game *g, const uint8_t *source, ClipVertex *out)
     } else {
         transform(position, g->transforms[256]);
         transform(position, g->transforms[2]);
+        memcpy(camera, position, sizeof camera);
         transform(position, g->transforms[3]);
     }
-    if (g->stages[0][24] == 2)
-        transform(uv, g->transforms[16]);
     for (unsigned i = 0; i < 4; ++i) {
         if (!isfinite(position[i]))
             return false;
         out->position[i] = position[i];
         out->tint[i] = (tint >> (i * 8)) & 255;
     }
-    out->u = uv[0];
-    out->v = uv[1];
-    return isfinite(out->u) && isfinite(out->v) && fabsf(out->u) < 4096 && fabsf(out->v) < 4096;
-}
-
-static uint32_t modulate(uint32_t color, const Vertex a, const Vertex b, const Vertex c,
-                         float wa, float wb, float wc)
-{
-    uint32_t out = 0;
-    for (unsigned lane = 0; lane < 4; ++lane) {
-        unsigned shift = 8 * lane;
-        float tint = a.tint[lane] * wa + b.tint[lane] * wb + c.tint[lane] * wc;
-        unsigned value = ((color >> shift) & 255) * fminf(tint, 255.0f) * (1.0f / 255);
-        out |= value << shift;
-    }
-    return out;
+    for (unsigned stage = 0; stage < FO_FIXED_STAGES; ++stage)
+        if ((samplers & (1u << stage)) &&
+            !fixed_texcoord(g, stage, source, offset + (colored ? 4 : 0), camera, screen, &out->uv[2 * stage]))
+            return false;
+    return true;
 }
 
 static unsigned blend_factor(unsigned code, unsigned src, unsigned dst, unsigned src_alpha,
@@ -648,7 +701,8 @@ static Vertex viewport_vertex(const Game *g, const ClipVertex *input, float scal
     memcpy(&far, &g->viewport[5], sizeof far);
     Vertex out = {.x = (g->viewport[0] + (p[0] * inv * 0.5f + 0.5f) * g->viewport[2]) * scale,
                   .y = (g->viewport[1] + (0.5f - p[1] * inv * 0.5f) * g->viewport[3]) * scale,
-                  .z = near + p[2] * inv * (far - near), .inv_w = inv, .u = input->u, .v = input->v};
+                  .z = near + p[2] * inv * (far - near), .inv_w = inv};
+    memcpy(out.uv, input->uv, sizeof out.uv);
     memcpy(out.tint, input->tint, sizeof out.tint);
     if (programmable)
         out.varying = input->varying;
@@ -671,11 +725,11 @@ static float plane_distance(const ClipVertex *vertex, unsigned plane)
 
 static ClipVertex interpolate(const ClipVertex *a, const ClipVertex *b, float weight, bool programmable)
 {
-    ClipVertex out = {.u = a->u + (b->u - a->u) * weight,
-                      .v = a->v + (b->v - a->v) * weight};
+    ClipVertex out = {0};
     for (unsigned i = 0; i < 4; ++i) {
         out.position[i] = a->position[i] + (b->position[i] - a->position[i]) * weight;
         out.tint[i] = a->tint[i] + (b->tint[i] - a->tint[i]) * weight;
+        out.uv[i] = a->uv[i] + (b->uv[i] - a->uv[i]) * weight;
     }
     if (programmable)
         for (unsigned i = 0; i < SHADER_VARYINGS; ++i)
@@ -683,9 +737,9 @@ static ClipVertex interpolate(const ClipVertex *a, const ClipVertex *b, float we
     return out;
 }
 
-static void triangle(Game *g, const DrawTarget *target, const Surface *texture, ShaderDraw *shader, Vertex a, Vertex b, Vertex c);
+static void triangle(Game *g, const DrawTarget *target, const FixedDraw *fixed, ShaderDraw *shader, Vertex a, Vertex b, Vertex c);
 
-static void clip_triangle(Game *g, const DrawTarget *target, const Surface *surface, ShaderDraw *shader, const ClipVertex input[3])
+static void clip_triangle(Game *g, const DrawTarget *target, const FixedDraw *fixed, ShaderDraw *shader, const ClipVertex input[3])
 {
     enum { PLANES = 7, MAX_POLYGON = 3 + PLANES };
     ClipVertex records[2][MAX_POLYGON];
@@ -716,7 +770,7 @@ static void clip_triangle(Game *g, const DrawTarget *target, const Surface *surf
     Vertex previous = viewport_vertex(g, &vertices[1], scale, shader != NULL);
     for (unsigned i = 2; i < count; ++i) {
         Vertex current = viewport_vertex(g, &vertices[i], scale, shader != NULL);
-        triangle(g, target, surface, shader, first, previous, current);
+        triangle(g, target, fixed, shader, first, previous, current);
         previous = current;
     }
 }
@@ -749,7 +803,7 @@ static unsigned stencil_op(unsigned operation, unsigned old, unsigned reference,
     }
 }
 
-static void triangle(Game *g, const DrawTarget *target, const Surface *t, ShaderDraw *shader, Vertex a, Vertex b, Vertex c)
+static void triangle(Game *g, const DrawTarget *target, const FixedDraw *fixed, ShaderDraw *shader, Vertex a, Vertex b, Vertex c)
 {
     float bx = b.x - a.x, by = b.y - a.y, cx = c.x - a.x, cy = c.y - a.y;
     float area = bx * cy - by * cx;
@@ -812,10 +866,20 @@ static void triangle(Game *g, const DrawTarget *target, const Surface *t, Shader
                              fminf(fmaxf(color[2], 0.f), 1.f) * 255.f,
                              fminf(fmaxf(color[3], 0.f), 1.f) * 255.f);
             } else {
-                value = t ? sample(g, 0, t, t->decoded, (a.u * wa + b.u * wb + c.u * wc) * weight,
-                                   (a.v * wa + b.v * wb + c.v * wc) * weight) : UINT32_MAX;
-                if (g->fvf & 0x40)
-                    value = modulate(value, a, b, c, wa * weight, wb * weight, wc * weight);
+                uint32_t texels[FO_FIXED_STAGES] = {0};
+                for (unsigned i = 0; i < FO_FIXED_STAGES; ++i) {
+                    const Surface *surface = fixed->textures[i];
+                    if (!surface)
+                        continue;
+                    unsigned u = 2 * i, v = u + 1;
+                    texels[i] = sample(g, i, surface, surface->decoded,
+                                       (a.uv[u] * wa + b.uv[u] * wb + c.uv[u] * wc) * weight,
+                                       (a.uv[v] * wa + b.uv[v] * wb + c.uv[v] * wc) * weight);
+                }
+                float diffuse[4];
+                for (unsigned i = 0; i < 4; ++i)
+                    diffuse[i] = (a.tint[i] * wa + b.tint[i] * wb + c.tint[i] * wc) * (weight / 255.f);
+                value = fixed_shade(&fixed->combiner, diffuse, texels);
             }
             if (g->raster[15]) {
                 unsigned alpha = value >> 24, reference = g->raster[24] & 255;
@@ -887,9 +951,21 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
     if (!draw_target(g, &target, g->raster[7], g->raster[D3D_STENCIL_ENABLE]))
         return false;
     ShaderDraw shaders = {0};
-    Surface *texture = programmable ? NULL : texture_at(g, 0);
-    if (programmable ? !prepare_shaders(g, &shaders) : g->texture_slots[0] && !texture)
-        return false;
+    FixedDraw material = {0};
+    if (programmable) {
+        if (!prepare_shaders(g, &shaders))
+            return false;
+    } else {
+        material.samplers = fixed_combiner(&material.combiner, g->stages, g->texture_slots,
+                                          g->raster[D3D_RS_TEXTURE_FACTOR]);
+        for (unsigned i = 0; i < FO_FIXED_STAGES; ++i) {
+            if (!(material.samplers & (1u << i)))
+                continue;
+            material.textures[i] = texture_at(g, i);
+            if (!material.textures[i])
+                return false;
+        }
+    }
 
     const uint8_t *indices = ib ? game_bytes(g, ib->data + first * index_size, index_count * index_size) : NULL;
     const uint8_t *vertices = game_bytes(g, vb->data + (uint32_t)start, count * g->stride);
@@ -956,7 +1032,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
             valid = gpu_fallback(g, "indexed staging allocation failed");
     }
     if (valid && !g->gpu)
-        valid = decode_draw_textures(g, texture, &shaders);
+        valid = decode_draw_textures(g, &material, &shaders);
 #endif
     for (unsigned i = 0; valid && i < n; ++i) {
         unsigned offset = type == 4 ? i * 3 : i;
@@ -985,7 +1061,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
                 const uint8_t *vertex = vertices + row * g->stride;
                 ClipVertex *output = row_map ? &cache[row] : &v[k];
                 *output = (ClipVertex){0};
-                bool decoded = programmable ? read_program_vertex(&shaders, vertex, output) : read_vertex(g, vertex, output);
+                bool decoded = programmable ? read_program_vertex(&shaders, vertex, output) : read_vertex(g, vertex, material.samplers, output);
                 entry = decoded ? 2 : 1;
 #ifdef __SWITCH__
                 if (decoded && staged) {
@@ -1016,33 +1092,32 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
             continue;
         }
 #endif
-        clip_triangle(g, &target, texture, programmable ? &shaders : NULL, v);
+        clip_triangle(g, &target, &material, programmable ? &shaders : NULL, v);
     }
 #ifdef __SWITCH__
     if (valid && staged && draw_count) {
-        const Surface *fixed_textures[16] = {texture};
+        const Surface *fixed_textures[16] = {material.textures[0], material.textures[1]};
         const GpuGeometry geometry = {
             .vertices = scratch->vertices, .indices = scratch->indices, .count = gpu_count,
             .stride = sizeof *scratch->vertices, .index_count = draw_count, .index_size = sizeof *scratch->indices,
-            .primitive = 4,
+            .primitive = 4, .combiner = &material.combiner,
         };
         if (!gpu_draw(g, &geometry,
                       programmable ? shaders.textures : fixed_textures,
-                      programmable ? shaders.pixel.samplers : texture != NULL)) {
+                      programmable ? shaders.pixel.samplers : material.samplers)) {
             valid = gpu_fallback(g, "unsupported shader or GPU upload limit") &&
-                    decode_draw_textures(g, texture, &shaders);
+                    decode_draw_textures(g, &material, &shaders);
             for (unsigned i = 0; valid && i < draw_count; i += 3) {
                 ClipVertex triangle[3] = {0};
                 for (unsigned k = 0; k < 3; ++k) {
                     const GpuVertex *source = &scratch->vertices[scratch->indices[i + k]];
                     memcpy(triangle[k].position, source->position, sizeof triangle[k].position);
                     triangle[k].varying = source->varying;
-                    triangle[k].u = source->varying.value[2][0];
-                    triangle[k].v = source->varying.value[2][1];
+                    memcpy(triangle[k].uv, &source->varying.value[2], sizeof triangle[k].uv);
                     for (unsigned lane = 0; lane < 4; ++lane)
                         triangle[k].tint[lane] = source->varying.value[0][lane] * 255.f;
                 }
-                clip_triangle(g, &target, texture, programmable ? &shaders : NULL, triangle);
+                clip_triangle(g, &target, &material, programmable ? &shaders : NULL, triangle);
             }
         }
     }
