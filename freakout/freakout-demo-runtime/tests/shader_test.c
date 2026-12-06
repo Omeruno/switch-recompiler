@@ -21,9 +21,11 @@ int main(void)
     ShaderVec position;
     ShaderVaryings varyings;
     Shader shader;
-    assert(shader_prepare(&shader, vs, sizeof vs, true, constants));
+    assert(shader_prepare(&shader, vs, sizeof vs, true));
     assert(shader.inputs[0] == 0x100);
-    assert(shader_vertex(&shader, inputs, &position, &varyings));
+    ShaderVec registers[256];
+    shader_constants(&shader, registers, constants);
+    assert(shader_vertex(&shader, registers, inputs, &position, &varyings));
     for (unsigned i = 0; i < 4; ++i) {
         assert(position[i] == constants[4][i]);
         assert(varyings.value[0][i] == inputs[0][3 - i]);
@@ -32,17 +34,25 @@ int main(void)
 
     // The alpha instruction co-issues with MUL and reads the previous r0.r.
     const uint32_t ps[] = {
-        0xffff0101, 0x42, 0xb00f0000, 0x01, 0x800f0000, 0xb0e40000,
+        0xffff0101, 0x51, 0xa00f0001, 0x3f800000, 0, 0, 0, 0x42, 0xb00f0000, 0x01, 0x800f0000, 0xb0e40000,
         0x05, 0x80070000, 0x80e40000, 0xa0e40000,
         0x40000001, 0x80080000, 0x80000000, 0xffff,
     };
     constants[0] = (ShaderVec){2.f, 1.f, 0.5f, 0.f};
     varyings.value[SHADER_COLORS] = (ShaderVec){0.25f, 0.75f, 0.f, 1.f};
-    assert(shader_prepare(&shader, ps, sizeof ps, false, constants));
+    assert(shader_prepare(&shader, ps, sizeof ps, false));
     assert(shader.samplers == 1);
-    ShaderVec result = shader_pixel(&shader, &varyings, sample, NULL);
+    shader_constants(&shader, registers, constants);
+    ShaderVec result = shader_pixel(&shader, registers, &varyings, sample, NULL);
     assert(result[0] == 0.5f && result[1] == 0.5f && result[2] == 0.375f && result[3] == 0.25f);
 
-    assert(!shader_prepare(&shader, ps, sizeof ps - 4, false, constants));
+    constants[0][0] = 3.f;
+    constants[1][0] = 9.f;
+    shader_constants(&shader, registers, constants);
+    assert(registers[0][0] == 3.f && registers[1][0] == 1.f);
+    result = shader_pixel(&shader, registers, &varyings, sample, NULL);
+    assert(result[0] == 0.75f && result[3] == 0.25f);
+
+    assert(!shader_prepare(&shader, ps, sizeof ps - 4, false));
     return 0;
 }

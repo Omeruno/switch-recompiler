@@ -62,7 +62,8 @@ static void stage_vertex(GpuVertex *vertex, const ClipVertex *source, bool progr
 #endif
 
 typedef struct {
-    Shader vertex, pixel;
+    const Shader *vertex, *pixel;
+    ShaderVec vertex_constants[256], pixel_constants[32];
     VertexAttribute attributes[16];
     const Surface *textures[16];
     const Game *game;
@@ -461,23 +462,21 @@ static ShaderVec shade_sample(void *context, unsigned slot, ShaderVec uv)
 static bool prepare_shaders(Game *g, ShaderDraw *draw)
 {
     draw->game = g;
+    draw->vertex = program_shader(g, g->vertex_shader, true);
+    draw->pixel = program_shader(g, g->pixel_shader, false);
+    if (!draw->vertex || !draw->pixel) {
+        fprintf(g->log, "Unsupported shader bytecode: vertex=%08x pixel=%08x\n", g->vertex_shader, g->pixel_shader);
+        return false;
+    }
+    shader_constants(draw->vertex, draw->vertex_constants, g->vertex_constants);
+    shader_constants(draw->pixel, draw->pixel_constants, g->pixel_constants);
+    draw->software_skin = skin_constants(g, draw->vertex_constants, g->vertex_shader);
     size_t bytes;
-    const uint32_t *vertex = program_data(g, g->vertex_shader, &bytes);
-    if (!shader_prepare(&draw->vertex, vertex, bytes, true, g->vertex_constants)) {
-        fprintf(g->log, "Unsupported vertex shader bytecode: %08x (%zu bytes)\n", g->vertex_shader, bytes);
-        return false;
-    }
-    draw->software_skin = skin_constants(g, draw->vertex.constants, g->vertex_shader);
-    const uint32_t *pixel = program_data(g, g->pixel_shader, &bytes);
-    if (!shader_prepare(&draw->pixel, pixel, bytes, false, g->pixel_constants)) {
-        fprintf(g->log, "Unsupported pixel shader bytecode: %08x (%zu bytes)\n", g->pixel_shader, bytes);
-        return false;
-    }
     const uint8_t *declaration = program_data(g, g->declaration, &bytes);
     if (!declaration || bytes < 16)
         return false;
     for (unsigned i = 0; i < 16; ++i) {
-        unsigned binding = draw->vertex.inputs[i];
+        unsigned binding = draw->vertex->inputs[i];
         if (!binding)
             continue;
         const uint8_t *element = declaration, *end = declaration + bytes - 8;
@@ -495,7 +494,7 @@ static bool prepare_shaders(Game *g, ShaderDraw *draw)
         draw->attributes[i].offset = offset;
     }
     for (unsigned i = 0; i < 16; ++i) {
-        if (!(draw->pixel.samplers & (1u << i)))
+        if (!(draw->pixel->samplers & (1u << i)))
             continue;
         unsigned u = g->samplers[i][1], v = g->samplers[i][2];
         draw->textures[i] = texture_at(g, i);
@@ -528,7 +527,7 @@ static bool read_program_vertex(const ShaderDraw *draw, const uint8_t *source, C
             memcpy(&values[i], field, 4 * (draw->attributes[i].type + 1));
         }
     }
-    if (!shader_vertex(&draw->vertex, values, &position, &out->varying))
+    if (!shader_vertex(draw->vertex, draw->vertex_constants, values, &position, &out->varying))
         return false;
     memcpy(out->position, &position, sizeof position);
     return true;
@@ -860,7 +859,7 @@ static void triangle(Game *g, const DrawTarget *target, const FixedDraw *fixed, 
                 ShaderVaryings varyings;
                 for (unsigned i = 0; i < SHADER_VARYINGS; ++i)
                     varyings.value[i] = (a.varying.value[i] * wa + b.varying.value[i] * wb + c.varying.value[i] * wc) * weight;
-                ShaderVec color = shader_pixel(&shader->pixel, &varyings, shade_sample, shader);
+                ShaderVec color = shader_pixel(shader->pixel, shader->pixel_constants, &varyings, shade_sample, shader);
                 value = rgba(fminf(fmaxf(color[0], 0.f), 1.f) * 255.f,
                              fminf(fmaxf(color[1], 0.f), 1.f) * 255.f,
                              fminf(fmaxf(color[2], 0.f), 1.f) * 255.f,
@@ -995,10 +994,10 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
             .index_count = index_count, .index_size = index_size, .primitive = type, .minimum = minimum,
             .vertex_revision = vb->locked ? 0 : vb->revision,
             .index_revision = ib && !ib->locked ? ib->revision : 0,
-            .attributes = shaders.attributes, .vertex_constants = shaders.vertex.constants,
+            .attributes = shaders.attributes, .vertex_constants = shaders.vertex_constants,
             .software_skin = shaders.software_skin,
         };
-        if (gpu_draw(g, &geometry, shaders.textures, shaders.pixel.samplers)) {
+        if (gpu_draw(g, &geometry, shaders.textures, shaders.pixel->samplers)) {
             ++g->program_draws;
             return true;
         }
@@ -1104,7 +1103,7 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         };
         if (!gpu_draw(g, &geometry,
                       programmable ? shaders.textures : fixed_textures,
-                      programmable ? shaders.pixel.samplers : material.samplers)) {
+                      programmable ? shaders.pixel->samplers : material.samplers)) {
             valid = gpu_fallback(g, "unsupported shader or GPU upload limit") &&
                     decode_draw_textures(g, &material, &shaders);
             for (unsigned i = 0; valid && i < draw_count; i += 3) {

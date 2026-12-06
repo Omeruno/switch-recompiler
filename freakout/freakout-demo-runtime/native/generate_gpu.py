@@ -101,7 +101,7 @@ def generate(assets, output, uam):
         elif not any(token & 65535 == 31 and register_type(words[1]) == 10 and
                (words[0] >> 27 & 15) != 2 for token, words in commands(shader)):
             programs.append((i, path.name, 'frag', translate(shader)))
-    declarations, catalog = [], []
+    declarations, catalog, indices = [], [], []
     with tempfile.TemporaryDirectory(prefix='freakout-gpu-') as scratch:
         for i, (source, name, stage, code) in enumerate(programs):
             blob = compile_program(uam, Path(scratch), stage, code)
@@ -109,7 +109,9 @@ def generate(assets, output, uam):
             data = ',\n    '.join(rows)
             declarations.append(f'static const uint8_t gpu_code_{i}[] = {{\n    {data}\n}};')
             catalog.append(f'    {{{source}, {json.dumps(name)}, gpu_code_{i}, sizeof gpu_code_{i}}},')
-    output.write_text('\n'.join((*declarations, 'static const GpuCode gpu_programs[] = {', *catalog, '};', '')))
+            indices.append(f'    [{source + 3}] = {i + 1},')
+    output.write_text('\n'.join((*declarations, 'static const GpuCode gpu_programs[] = {', *catalog, '};',
+                                 'static const unsigned gpu_program_indices[] = {', *indices, '};', '')))
     print(f'Compiled {len(programs) - 2} DX9 programs and two built-in programs.')
 
 

@@ -15,7 +15,7 @@ enum {
     CRT_IOB = BSS + 0x900, CRT_FILE_SIZE = 32,
     HEAP_START = 0x01000000, RESOURCE_HEAP_START = 0x07000000, MAX_IMPORTS = 4096, MAX_SPANS = 131072,
     MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, LOCK_CACHE_SIZE = 64, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, MAX_MIPS = 13,
-    MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, BUFFER_CACHE_SIZE = 1024, MAX_WAIT = 64, MAX_PROGRAMS = 256, MAX_SURFACES = 32,
+    MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, BUFFER_CACHE_SIZE = 1024, MAX_WAIT = 64, MAX_PROGRAMS = 256, PROGRAM_CACHE_SIZE = 512, MAX_SURFACES = 32,
 };
 
 typedef struct { const char *dll, *name; } Import;
@@ -65,6 +65,7 @@ typedef struct {
     uint32_t handle, refs, bytes, data, kind;
     int source_index;
     uint8_t digest[32];
+    struct Shader *shader;
 } Program;
 typedef struct { int32_t left, top, right, bottom; } D3DRect;
 enum {
@@ -154,6 +155,7 @@ typedef struct {
     uint16_t buffer_cache[BUFFER_CACHE_SIZE];
     uint64_t buffer_revision;
     Program programs[MAX_PROGRAMS];
+    uint16_t program_cache[PROGRAM_CACHE_SIZE];
     uint32_t declaration, vertex_shader, pixel_shader;
     uint32_t vertex_constants[256][4], pixel_constants[32][4];
     unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates;
@@ -232,6 +234,7 @@ bool win32_dispatch(Game *game, const Import *call);
 bool d3d_dispatch(Game *game, const Import *call);
 bool program_dispatch(Game *g, const Import *call);
 const void *program_data(Game *g, uint32_t handle, size_t *bytes);
+const struct Shader *program_shader(Game *g, uint32_t handle, bool vertex);
 int program_source_index(Game *g, uint32_t handle);
 bool program_matches(Game *game, uint32_t handle, size_t bytes, const uint8_t digest[32]);
 void program_clear_declaration(Game *g);

@@ -1,4 +1,6 @@
 #include "game.h"
+#include "shader.h"
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -46,11 +48,25 @@ static int source_index(const void *data, size_t bytes)
     return -1;
 }
 
+static unsigned program_cache_slot(uint32_t handle)
+{
+    return ((handle >> 4) ^ (handle >> 14)) & (PROGRAM_CACHE_SIZE - 1);
+}
+
 static Program *lookup(Game *g, uint32_t handle)
 {
-    for (unsigned i = 0; handle && i < MAX_PROGRAMS; ++i)
-        if (g->programs[i].handle == handle)
+    if (!handle)
+        return NULL;
+    unsigned slot = program_cache_slot(handle);
+    Program *cached = &g->programs[g->program_cache[slot]];
+    if (cached->handle == handle)
+        return cached;
+    for (unsigned i = 0; i < MAX_PROGRAMS; ++i) {
+        if (g->programs[i].handle == handle) {
+            g->program_cache[slot] = i;
             return &g->programs[i];
+        }
+    }
     return NULL;
 }
 
@@ -74,10 +90,28 @@ const void *program_data(Game *g, uint32_t handle, size_t *bytes)
     return program ? game_bytes(g, program->data, program->bytes) : NULL;
 }
 
+const Shader *program_shader(Game *g, uint32_t handle, bool vertex)
+{
+    Program *program = lookup(g, handle);
+    if (!program || program->kind != (vertex ? VERTEX : PIXEL))
+        return NULL;
+    if (!program->shader) {
+        const uint32_t *tokens = (const uint32_t *)game_bytes(g, program->data, program->bytes);
+        Shader *shader = malloc(sizeof(*shader));
+        if (!shader || !shader_prepare(shader, tokens, program->bytes, vertex)) {
+            free(shader);
+            return NULL;
+        }
+        program->shader = shader;
+    }
+    return program->shader;
+}
+
 static uint32_t drop(Game *g, Program *program)
 {
     uint32_t refs = --program->refs;
     if (!refs) {
+        free(program->shader);
         release(g, program->data);
         release(g, program->handle);
         *program = (Program){0};
@@ -98,6 +132,7 @@ static uint32_t create(Game *g, const void *source, size_t bytes, unsigned kind)
         }
         memcpy(guest_pointer(data), source, bytes);
         Program *program = &g->programs[i];
+        g->program_cache[program_cache_slot(handle)] = i;
         *program = (Program){.handle = handle, .refs = 1, .bytes = bytes, .data = data, .kind = kind,
                              .source_index = -1};
         if (kind == VERTEX || kind == PIXEL)

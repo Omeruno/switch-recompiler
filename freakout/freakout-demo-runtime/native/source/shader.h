@@ -15,8 +15,9 @@ typedef struct {
     uint8_t relative[3];
 } ShaderInstruction;
 
-typedef struct {
-    ShaderVec constants[256];
+typedef struct Shader {
+    ShaderVec literals[256];
+    uint32_t defined[8];
     ShaderInstruction instructions[256];
     uint16_t inputs[16];
     unsigned count, samplers, major;
@@ -25,7 +26,8 @@ typedef struct {
 
 typedef ShaderVec (*ShaderSampler)(void *, unsigned, ShaderVec);
 
-bool shader_prepare(Shader *shader, const uint32_t *tokens, size_t bytes, bool vertex, const void *constants);
-bool shader_vertex(const Shader *shader, const ShaderVec inputs[16], ShaderVec *position, ShaderVaryings *output);
-ShaderVec shader_pixel(const Shader *shader, const ShaderVaryings *input, ShaderSampler sample, void *context);
+bool shader_prepare(Shader *shader, const uint32_t *tokens, size_t bytes, bool vertex);
+void shader_constants(const Shader *shader, ShaderVec *output, const void *registers);
+bool shader_vertex(const Shader *shader, const ShaderVec *constants, const ShaderVec inputs[16], ShaderVec *position, ShaderVaryings *output);
+ShaderVec shader_pixel(const Shader *shader, const ShaderVec *constants, const ShaderVaryings *input, ShaderSampler sample, void *context);
 #endif

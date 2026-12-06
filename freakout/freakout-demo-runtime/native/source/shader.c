@@ -108,7 +108,7 @@ static bool decode(Shader *s, uint32_t opcode, uint32_t word, const uint32_t *ar
     return true;
 }
 
-bool shader_prepare(Shader *s, const uint32_t *tokens, size_t bytes, bool vertex, const void *constants)
+bool shader_prepare(Shader *s, const uint32_t *tokens, size_t bytes, bool vertex)
 {
     if (!tokens || bytes < 8 || bytes % 4)
         return false;
@@ -118,7 +118,6 @@ bool shader_prepare(Shader *s, const uint32_t *tokens, size_t bytes, bool vertex
         (profile != 0x101 && profile != 0x200))
         return false;
     const unsigned limit = vertex ? 256 : 32;
-    memcpy(s->constants, constants, limit * sizeof(ShaderVec));
     for (size_t i = 1, end = bytes / 4; i < end;) {
         uint32_t opcode = tokens[i++];
         unsigned operation = opcode & 0xffff;
@@ -156,7 +155,9 @@ bool shader_prepare(Shader *s, const uint32_t *tokens, size_t bytes, bool vertex
         } else if (operation == DEF) {
             if (length != 5 || index_of(words[0]) >= limit || kind(words[0]) != REG_CONST)
                 return false;
-            memcpy(&s->constants[index_of(words[0])], words + 1, sizeof(ShaderVec));
+            unsigned index = index_of(words[0]);
+            memcpy(&s->literals[index], words + 1, sizeof(ShaderVec));
+            s->defined[index / 32] |= 1u << (index % 32);
         } else if (!length || !decode(s, opcode, words[0], words + 1, length)) {
             return false;
         }
@@ -164,10 +165,22 @@ bool shader_prepare(Shader *s, const uint32_t *tokens, size_t bytes, bool vertex
     return false;
 }
 
+void shader_constants(const Shader *shader, ShaderVec *output, const void *registers)
+{
+    unsigned count = shader->vertex ? 256 : 32;
+    memcpy(output, registers, count * sizeof(*output));
+    for (unsigned base = 0; base < count; base += 32) {
+        for (uint32_t remaining = shader->defined[base / 32]; remaining; remaining &= remaining - 1) {
+            unsigned index = base + __builtin_ctz(remaining);
+            output[index] = shader->literals[index];
+        }
+    }
+}
+
 typedef struct {
     ShaderVec temp[32], texture[8], address, position, result;
     ShaderVaryings output;
-    const ShaderVec *inputs;
+    const ShaderVec *inputs, *constants;
 } Registers;
 
 static const ShaderVec zero = {0, 0, 0, 0};
@@ -203,7 +216,7 @@ static ShaderVec read_source(const Shader *s, Registers *regs, uint32_t word, un
                 return zero;
             at += (int)offset;
         }
-        value = (unsigned)at < (s->vertex ? 256u : 32u) ? s->constants[at] : zero;
+        value = (unsigned)at < (s->vertex ? 256u : 32u) ? regs->constants[at] : zero;
     } else if (kind(word) == REG_INPUT) {
         value = regs->inputs[index];
     } else {
@@ -334,9 +347,9 @@ static void run(const Shader *s, Registers *regs, const ShaderVaryings *input, S
     }
 }
 
-bool shader_vertex(const Shader *shader, const ShaderVec inputs[16], ShaderVec *position, ShaderVaryings *output)
+bool shader_vertex(const Shader *shader, const ShaderVec *constants, const ShaderVec inputs[16], ShaderVec *position, ShaderVaryings *output)
 {
-    Registers regs = {.inputs = inputs};
+    Registers regs = {.inputs = inputs, .constants = constants};
     run(shader, &regs, NULL, NULL, NULL);
     *position = regs.position;
     *output = regs.output;
@@ -346,9 +359,9 @@ bool shader_vertex(const Shader *shader, const ShaderVec inputs[16], ShaderVec *
     return true;
 }
 
-ShaderVec shader_pixel(const Shader *shader, const ShaderVaryings *input, ShaderSampler sample, void *context)
+ShaderVec shader_pixel(const Shader *shader, const ShaderVec *constants, const ShaderVaryings *input, ShaderSampler sample, void *context)
 {
-    Registers regs = {.inputs = input->value};
+    Registers regs = {.inputs = input->value, .constants = constants};
     memcpy(regs.texture, input->value + SHADER_COLORS, sizeof regs.texture);
     run(shader, &regs, input, sample, context);
     return shader->major == 1 ? regs.temp[0] : regs.result;

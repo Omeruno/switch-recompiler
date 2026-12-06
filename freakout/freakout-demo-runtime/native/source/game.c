@@ -562,6 +562,8 @@ void game_close(Game *game)
     media_close(game);
     audio_bank_close(game);
     render_close(game);
+    for (unsigned i = 0; i < MAX_PROGRAMS; ++i)
+        free(game->programs[i].shader);
     for (unsigned i = 0; i < MAX_TEXTURES; ++i)
         for (unsigned j = 0; j < game->textures[i].levels; ++j) {
             free(game->textures[i].mip[j].decoded);

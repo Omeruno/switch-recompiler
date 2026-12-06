@@ -857,10 +857,9 @@ void gpu_release_surface(Game *game, const Surface *surface)
 
 static unsigned gpu_program(int source)
 {
-    unsigned i = 0;
-    while (i < COUNT(gpu_programs) && gpu_programs[i].source != source)
-        ++i;
-    return i;
+    unsigned key = (unsigned)source + 3u;
+    unsigned index = key < COUNT(gpu_program_indices) ? gpu_program_indices[key] : 0;
+    return index ? index - 1 : COUNT(gpu_programs);
 }
 
 static bool stage_indices(uint16_t *destination, const GpuGeometry *geometry, bool rebase)
