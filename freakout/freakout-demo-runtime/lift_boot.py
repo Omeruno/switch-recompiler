@@ -481,6 +481,33 @@ def inline_hot_helpers(runtime):
     return runtime
 
 
+def link_chunk(routines, boundaries):
+    """Link known local edges while preserving guest exit addresses and hooks."""
+    addresses = {address for address, _ in routines} - boundaries
+    declarations = set()
+    conditional = re.compile(r'dispatch(?:_jmp)?\(c, (0x[0-9a-f]+u)\); return;', re.I)
+    terminal = re.compile(r'(?:dispatch(?:_jmp)?\(c, (0x[0-9a-f]+u)\);|c->eip = (0x[0-9a-f]+u);)\s*}$', re.I)
+
+    def edge(address, original):
+        target = int(address[:-1], 16)
+        if target not in addresses:
+            return original
+        declarations.add(target)
+        return f'FO_DIRECT(L_{target:08X}, {address});'
+
+    bodies = []
+    for _, body in routines:
+        body = conditional.sub(lambda match: edge(match[1], match[0]), body)
+        match = terminal.search(body)
+        if match:
+            linked = edge(match[1] or match[2], match[0])
+            if linked != match[0]:
+                body = body[:match.start()] + linked + '\n}'
+        bodies.append(body)
+    prototypes = '\n'.join(f'void L_{target:08X}(CPU *c);' for target in sorted(declarations))
+    return prototypes + '\n' + '\n'.join(bodies)
+
+
 def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, native_memory=LOW_MEMORY,
          static_coverage=False):
     sys.path.insert(0, str(upstream / "tools/lift"))
@@ -607,7 +634,7 @@ uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c);
     if not boot.stop_at_winmain:
         boundary = f"if (c->eip == 0x{boot.winmain_address:08x}u && !seen_winmain++) return c->eip;"
     if not standalone and skin_deform:
-        boundary += "\n        if (count && (c->eip == FO_SKIN_DEFORM || c->eip == FO_SKIN_MATRICES)) return c->eip;"
+        boundary += "\n        if (fo_block_budget != 2048 && (c->eip == FO_SKIN_DEFORM || c->eip == FO_SKIN_MATRICES)) return c->eip;"
     own_main = "int main(void) { return 0; }" if standalone else ""
     winmain_state = "static unsigned seen_winmain;" if not boot.stop_at_winmain else ""
     block_helpers = """static inline void dispatch(CPU *c, uint32_t target) { c->eip = target; }
@@ -639,10 +666,26 @@ static inline void guest_cpuid(CPU *c)
 
 """
     if static_coverage:
+        block_helpers += r"""
+extern unsigned fo_block_budget;
+#if defined(__has_attribute) && __has_attribute(musttail)
+#define FO_DIRECT(block, address) do { \
+    c->eip = (address); \
+    if (fo_block_budget) { \
+        --fo_block_budget; \
+        [[gnu::musttail]] return block(c); \
+    } \
+    return; \
+} while (0)
+#else
+#define FO_DIRECT(block, address) do { c->eip = (address); return; } while (0)
+#endif
+"""
+        boundaries = {boot.winmain_address, skin_deform, skin_matrices}
         chunks = defaultdict(list)
         for address, body in routines:
-            chunks[address >> 16].append(body.removeprefix('static '))
-        parts = {out / f'blocks-part-{group:04x}.c': '\n'.join(group_bodies)
+            chunks[address >> 16].append((address, body.removeprefix('static ')))
+        parts = {out / f'blocks-part-{group:04x}.c': link_chunk(group_bodies, boundaries)
                  for group, group_bodies in chunks.items()}
         blocks = '\n'.join(f'void L_{address:08X}(CPU *c);' for address, _ in routines)
     else:
@@ -664,6 +707,7 @@ _Static_assert(sizeof(CPU) <= 0x1000, "CPU state exceeds its guest page");
 
 uint8_t *fo_guest_low;
 static uint8_t *runtime_mem;
+unsigned fo_block_budget;
 """ + winmain_state + """
 uint32_t g_image_delta;
 
@@ -715,11 +759,12 @@ uint32_t advance(uint8_t *guest, uint8_t *runtime, CPU *c)
         init_lookup();
     fo_guest_low = guest;
     runtime_mem = runtime;
-    for (unsigned count = 0; count < 2048; count++) {
+    for (fo_block_budget = 2048; fo_block_budget;) {
 """ + boundary + """
         BlockRunner block = lookup(c->eip);
         if (!block)
             return c->eip;
+        --fo_block_budget;
         block(c);
     }
     return 0;

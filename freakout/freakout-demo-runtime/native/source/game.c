@@ -487,7 +487,13 @@ bool game_step(Game *game)
     if (skin_hook(game->cpu.eip))
         skin_observe(game);
     // WinMain is recognized in the generated dispatcher once without skipping its body.
+    uint64_t sampled = game->sample_cpu ? native_now_ns() : 0;
     uint32_t address = advance(game->low, game->runtime, &game->cpu);
+    if (game->sample_cpu) {
+        uint64_t now = native_now_ns();
+        game->sampled_guest_ns += now - sampled;
+        sampled = now;
+    }
     if (!address || (skin_hook(address) && has_block(address)))
         return true;
     if (address == FO_WINMAIN && !game->winmain && has_block(address)) {
@@ -520,7 +526,10 @@ bool game_step(Game *game)
         unsigned slot = (address - API_BASE) / 16;
         game->calls++;
         unsigned previous = game->current_thread;
-        if (dispatch_import(game, slot)) {
+        bool handled = dispatch_import(game, slot);
+        if (game->sample_cpu)
+            game->sampled_import_ns += native_now_ns() - sampled;
+        if (handled) {
             if (game->thread_count > 1 && previous == game->current_thread && ++game->import_slice >= 8192) {
                 ++game->clock;
                 return switch_thread(game);

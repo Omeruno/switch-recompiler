@@ -59,8 +59,10 @@ void skin_observe(Game *g)
             return;
         if (FO_STEAM_EDITION) {
             uint32_t partition;
-            if (word(g, skin + 0x28, &partition) && !partition)
+            if (word(g, skin + 0x28, &partition) && !partition) {
+                ++g->software_skin_deforms;
                 g->software_skin_draw = g->draws + 1;
+            }
         } else if (!observed(g, skin) && g->deformed_count < sizeof g->deformed_skins / sizeof *g->deformed_skins) {
             g->deformed_skins[g->deformed_count++] = skin;
         }

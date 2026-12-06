@@ -44,6 +44,7 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     uint64_t frame_ns[30];
     unsigned over_budget = 0, sample_calls = 0;
     unsigned posed_min = UINT32_MAX, posed_max = 0;
+    unsigned deformed_min = UINT32_MAX, deformed_max = 0;
     bool seen_skinning = false;
     while (!limit || g->presents < limit) {
         if (poll && !(progress % 256)) {
@@ -72,14 +73,28 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             presentation_ns += now - presentation_start;
             unsigned posed = g->software_skin_updates;
             g->software_skin_updates = 0;
+            unsigned deformed = g->software_skin_deforms;
+            g->software_skin_deforms = 0;
             if (posed < posed_min)
                 posed_min = posed;
             if (posed > posed_max)
                 posed_max = posed;
+            if (deformed < deformed_min)
+                deformed_min = deformed;
+            if (deformed > deformed_max)
+                deformed_max = deformed;
             unsigned frame = (g->presents - 1) % 30;
             frame_ns[frame] = now - last_frame;
             over_budget += frame_ns[frame] > 33333334;
             last_frame = now;
+#ifdef FO_STEAM_GPU_TEST
+            if (g->sample_cpu) {
+                fprintf(log, "CPU sample at Present #%u: %.2f ms translated x86, %.2f ms native imports including render setup\n",
+                        g->presents, g->sampled_guest_ns / 1e6, g->sampled_import_ns / 1e6);
+                g->sampled_guest_ns = g->sampled_import_ns = 0;
+            }
+            g->sample_cpu = g->presents % 120 == 119;
+#endif
             if (frame == 29) {
                 qsort(frame_ns, 30, sizeof frame_ns[0], compare_frame_times);
                 unsigned width = g->frame_width, height = g->frame_height;
@@ -101,10 +116,12 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                         guest / 30000000.0, input_ns / 30000000.0, (g->calls - sample_calls) / 30);
                 seen_skinning |= posed_max != 0;
                 if (seen_skinning)
-                    fprintf(log, "Software skin matrices at Present #%u: %u-%u updates per frame\n",
-                            g->presents, posed_min, posed_max);
+                    fprintf(log, "Software skin matrices at Present #%u: %u-%u updates per frame, %u-%u deforms\n",
+                            g->presents, posed_min, posed_max, deformed_min, deformed_max);
                 posed_min = UINT32_MAX;
                 posed_max = 0;
+                deformed_min = UINT32_MAX;
+                deformed_max = 0;
                 fflush(log);
                 sample_start = now;
                 sample_render = g->render_ns;
@@ -132,8 +149,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.24 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.24.log"
+#define BUILD_NAME "FreakOut Steam 0.1.25 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.25.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

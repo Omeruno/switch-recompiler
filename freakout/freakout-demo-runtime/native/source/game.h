@@ -91,6 +91,8 @@ typedef struct {
     unsigned recent_count;
     unsigned calls, presents, clears, clear_features, draws, frame_draws, presented_draws, program_draws;
     uint64_t render_ns;
+    uint64_t sampled_guest_ns, sampled_import_ns;
+    bool sample_cpu;
     struct RenderScratch *render_scratch;
     unsigned frame_width, frame_height, raster_divisor;
     struct NativeGpu *gpu;
@@ -158,7 +160,7 @@ typedef struct {
     uint16_t program_cache[PROGRAM_CACHE_SIZE];
     uint32_t declaration, vertex_shader, pixel_shader;
     uint32_t vertex_constants[256][4], pixel_constants[32][4];
-    unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates;
+    unsigned deformed_frame, deformed_count, software_skin_draw, software_skin_updates, software_skin_deforms;
     uint32_t deformed_skins[64], skin_renderer;
     float software_skin_constants[7][4];
     D3DRect scissor;
