@@ -69,6 +69,7 @@ static int wait_status(Game *g, unsigned thread, const uint32_t *handles, unsign
 
 bool switch_thread(Game *g)
 {
+    ++g->trace_switches;
     g->import_slice = 0;
     unsigned previous = g->current_thread;
     GuestThread *active = &g->threads[previous];
@@ -152,6 +153,7 @@ static bool wait_many(Game *g, const uint32_t *handles, unsigned count, bool all
         return result(g, 258, pop);
     result(g, 0, pop);
     memcpy(active->wait, handles, count * sizeof *handles);
+    ++g->trace_waits;
     active->wait_count = count;
     active->wait_all = all;
     active->deadline = timeout == UINT32_MAX ? UINT64_MAX : g->clock + timeout;

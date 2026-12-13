@@ -1,4 +1,5 @@
 #include "game.h"
+#include "trace.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -48,6 +49,10 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     bool seen_skinning = false;
 #ifdef FO_STEAM_GPU_TEST
     unsigned last_pose_sample = 0;
+    fo_trace_active = 0;
+    fprintf(log, "Profile: %s, guest resolution from %s\n",
+            g->skip_call_trace ? "control" : "CALL/RET each 120th Present",
+            g->prefer_720p ? "720p override" : "config.cfg");
 #endif
     while (!limit || g->presents < limit) {
         if (poll && !(progress % 256)) {
@@ -103,12 +108,13 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                         (unsigned)g->pose_pad.buttons, (double)g->pose_guest_delta * 1000, frame_ns[frame] / 1e6);
                 last_pose_sample = g->presents;
             }
+            trace_frame(g, frame_ns[frame], posed);
             if (g->sample_cpu) {
                 fprintf(log, "CPU sample at Present #%u: %.2f ms translated x86, %.2f ms native imports including render setup\n",
                         g->presents, g->sampled_guest_ns / 1e6, g->sampled_import_ns / 1e6);
                 g->sampled_guest_ns = g->sampled_import_ns = 0;
             }
-            g->sample_cpu = g->presents % 120 == 119;
+            g->sample_cpu = g->presents % 120 >= 118;
 #endif
             if (frame == 29) {
                 qsort(frame_ns, 30, sizeof frame_ns[0], compare_frame_times);
@@ -164,8 +170,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.28 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.28.log"
+#define BUILD_NAME "FreakOut Steam 0.1.29 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.29.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -284,7 +290,8 @@ int main(void)
 #ifdef FO_STEAM_GPU_TEST
         game->gpu_vertex_programs = !(launch_buttons & HidNpadButton_ZL);
         game->realtime_guest_clock = !(launch_buttons & HidNpadButton_ZR);
-        game->prefer_720p = use_gpu && !(launch_buttons & HidNpadButton_Y);
+        game->prefer_720p = false;
+        game->skip_call_trace = (launch_buttons & HidNpadButton_Y) != 0;
 #else
         game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
 #endif
@@ -438,6 +445,7 @@ int main(int argc, char **argv)
     game->realtime_guest_clock = realtime && !strcmp(realtime, "1");
     const char *prefer_720p = getenv("FREAKOUT_720P");
     game->prefer_720p = FO_STEAM_EDITION && prefer_720p && !strcmp(prefer_720p, "1");
+    game->skip_call_trace = getenv("FREAKOUT_NO_TRACE") != NULL;
     Script script = {.fp = argc >= 5 ? fopen(argv[4], "r") : NULL};
     if (argc >= 5 && !script.fp) {
         free(game);

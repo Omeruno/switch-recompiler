@@ -1,4 +1,5 @@
 #include "game.h"
+#include "trace.h"
 #include "combiner.h"
 #include "shader.h"
 #include "gpu.h"
@@ -970,6 +971,7 @@ static bool supported_blend(unsigned source, unsigned dest, unsigned op)
 
 bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
 {
+    uint64_t setup = g->sample_cpu ? native_now_ns() : 0;
     unsigned type = arg(g, 1), n = arg(g, ib ? 6 : 3);
     if (type < 4 || type > 6 || !n || n > 65536)
         return false;
@@ -1019,6 +1021,12 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
     const uint8_t *vertices = game_bytes(g, vb->data + (uint32_t)start, count * g->stride);
     if (!vertices || (ib && !indices))
         return false;
+    if (setup)
+        g->draw_setup_ns += native_now_ns() - setup;
+#ifdef FO_STEAM_GPU_TEST
+    if (shaders.software_skin && g->software_skin_updates == 1)
+        trace_local(g, vertices, count);
+#endif
 #ifdef __SWITCH__
     if (g->presents < 8)
 #endif

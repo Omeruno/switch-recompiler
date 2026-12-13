@@ -28,7 +28,7 @@ typedef struct {
     size_t span_count, free_span_count;
     Span spans[MAX_SPANS];
     struct { uint32_t start, size; } free_spans[MAX_SPANS];
-    uint32_t top, limit;
+    uint32_t top, limit, allocations;
 } Heap;
 typedef struct { uint32_t next, end, stack, ret; } Constructors;
 typedef struct {
@@ -38,10 +38,10 @@ typedef struct {
     uint32_t *decoded;
     float *depth_samples;
     uint8_t *stencil_samples;
-    uint32_t gpu_generation;
+    uint32_t gpu_generation, trace_id;
 } Surface;
 typedef struct {
-    uint32_t handle, refs, levels;
+    uint32_t handle, refs, levels, trace_id;
     uint32_t surfaces[MAX_MIPS];
     Surface mip[MAX_MIPS];
 } Texture;
@@ -59,6 +59,7 @@ typedef struct {
 typedef struct {
     uint32_t handle, refs, bytes, data, usage, format, pool, kind, lock_start, lock_size;
     uint64_t revision;
+    uint32_t trace_id;
     bool locked;
 } Buffer;
 typedef struct {
@@ -66,6 +67,7 @@ typedef struct {
     int source_index;
     uint8_t digest[32];
     struct Shader *shader;
+    uint32_t trace_id;
 } Program;
 typedef struct { int32_t left, top, right, bottom; } D3DRect;
 enum {
@@ -95,7 +97,14 @@ typedef struct {
     unsigned calls, presents, clears, clear_features, draws, frame_draws, presented_draws, program_draws;
     uint64_t render_ns;
     uint64_t sampled_guest_ns, sampled_import_ns;
-    bool sample_cpu;
+    bool sample_cpu, skip_call_trace;
+#ifdef FO_STEAM_GPU_TEST
+    unsigned api_counts[MAX_IMPORTS];
+    unsigned resource_frees;
+    struct { unsigned frame, id, handle, kind; } retired[32];
+#endif
+    unsigned state_changes, next_resource, trace_skin, trace_switches, trace_waits;
+    uint64_t draw_setup_ns;
     struct RenderScratch *render_scratch;
     unsigned frame_width, frame_height, raster_divisor;
     struct NativeGpu *gpu;
@@ -190,6 +199,20 @@ typedef struct {
     struct { int32_t minimum, maximum; uint32_t dead_zone; bool has_range; } controller_axes[5];
     uint8_t keys[256], virtual_keys[256];
 } Game;
+
+// Only track destroyed handles here. A handle can legally be reused later.
+static inline void resource_retired(Game *g, uint32_t id, uint32_t h, unsigned kind)
+{
+#ifdef FO_STEAM_GPU_TEST
+    unsigned i = g->resource_frees++ % 32;
+    g->retired[i].frame = g->presents + 1;
+    g->retired[i].id = id;
+    g->retired[i].handle = h;
+    g->retired[i].kind = kind;
+#else
+    (void)g; (void)id; (void)h; (void)kind;
+#endif
+}
 
 extern const Methods d3d_root, d3d_device, d3d_surface, d3d_texture, di_root, di_device, video_graph, video_events, video_control, video_position, video_window;
 extern const Methods d3d_vertex_buffer, d3d_index_buffer;

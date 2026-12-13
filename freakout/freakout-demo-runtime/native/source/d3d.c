@@ -91,6 +91,9 @@ static bool root(Game *g, const char *name)
         g->device_refs = 1;
         g->back = (Surface){.format = p[2], .usage = 1, .width = p[0], .height = p[1], .refs = 1};
         g->depth = (Surface){.format = p[10], .usage = 2, .width = p[0], .height = p[1], .refs = 1};
+        g->back.trace_id = ++g->next_resource;
+        if (g->depth_buffer)
+            g->depth.trace_id = ++g->next_resource;
         g->color_target = g->backbuffer;
         g->depth_target = g->depth_buffer;
         g->raster[7] = p[9] != 0;
@@ -177,6 +180,7 @@ uint32_t d3d_texture_release(Game *g, Texture *t)
             release(g, t->mip[level].data);
             release(g, t->surfaces[level]);
         }
+        resource_retired(g, t->trace_id, t->handle, 1);
         release(g, t->handle);
         *t = (Texture){0};
     }
@@ -199,6 +203,7 @@ static uint32_t release_surface(Game *g, uint32_t handle, Surface *surface, Text
                 free(surface->depth_samples);
                 free(surface->stencil_samples);
                 release(g, surface->data);
+                resource_retired(g, surface->trace_id, handle, 2);
                 release(g, handle);
                 g->surfaces[i].handle = 0;
                 *surface = (Surface){0};
@@ -235,7 +240,7 @@ static bool create_surface(Game *g, bool depth)
         if (!handle)
             break;
         g->surfaces[i].handle = handle;
-        g->surfaces[i].image = (Surface){.format = format, .usage = depth ? 2 : 1,
+        g->surfaces[i].image = (Surface){.trace_id = ++g->next_resource, .format = format, .usage = depth ? 2 : 1,
                                          .width = width, .height = height, .refs = 1};
         wr32(output, handle);
         return result(g, S_OK, 36);
@@ -258,6 +263,7 @@ static bool set_target(Game *g, uint32_t handle, bool depth)
         ++new_owner->refs;
     if (previous)
         release_surface(g, *binding, previous, old_owner);
+    g->state_changes += *binding != handle;
     *binding = handle;
     if (!depth)
         reset_viewport(g, next);
@@ -459,8 +465,9 @@ Texture *d3d_texture_create(Game *g, uint32_t width, uint32_t height, uint32_t l
             return NULL;
         t->refs = 1;
         t->levels = levels;
+        t->trace_id = ++g->next_resource;
         for (unsigned m = 0; m < levels; ++m) {
-            t->mip[m] = (Surface){.format = format, .usage = usage, .pool = pool,
+            t->mip[m] = (Surface){.trace_id = ++g->next_resource, .format = format, .usage = usage, .pool = pool,
                                   .width = width, .height = height, .refs = 1};
             if (width > 1)
                 width >>= 1;
@@ -516,6 +523,7 @@ static uint32_t drop_buffer(Game *g, Buffer *buffer)
     uint32_t refs = --buffer->refs;
     if (!refs) {
         release(g, buffer->data);
+        resource_retired(g, buffer->trace_id, buffer->handle, buffer->kind);
         release(g, buffer->handle);
         *buffer = (Buffer){0};
     }
@@ -534,6 +542,7 @@ static bool bind_buffer(Game *g, uint32_t *binding, uint32_t handle, uint32_t ki
         ++next->refs;
     if (previous)
         drop_buffer(g, previous);
+    ++g->state_changes;
     *binding = handle;
     return true;
 }
@@ -555,7 +564,7 @@ static bool create_buffer(Game *g, bool vertex)
             release(g, data);
             return result(g, 0x8007000eu, 28);
         }
-        *b = (Buffer){.handle = handle, .refs = 1, .bytes = bytes, .data = data,
+        *b = (Buffer){.trace_id = ++g->next_resource, .handle = handle, .refs = 1, .bytes = bytes, .data = data,
                       .usage = arg(g, 2), .format = arg(g, 3), .pool = arg(g, 4), .kind = vertex ? 6 : 7,
                       .revision = ++g->buffer_revision};
         g->buffer_cache[buffer_cache_slot(handle)] = i;
@@ -662,6 +671,7 @@ static bool device(Game *g, const char *name)
             ++next->refs;
         if (previous)
             d3d_texture_release(g, previous);
+        g->state_changes += g->texture_slots[a] != b;
         g->texture_slots[a] = b;
         return result(g, S_OK, 12);
     }
@@ -704,14 +714,17 @@ static bool device(Game *g, const char *name)
         if (((a >= D3D_STENCIL_FAIL && a <= D3D_STENCIL_FUNC) ||
              (a >= D3D_CCW_STENCIL_FAIL && a <= D3D_CCW_STENCIL_FUNC)) && (b < 1 || b > 8))
             return result(g, INVALID_CALL, 12);
+        g->state_changes += g->raster[a] != b;
         g->raster[a] = b;
         return result(g, S_OK, 12);
     }
     if (IS("SetSamplerState") && a < 16 && b < 16) {
+        g->state_changes += g->samplers[a][b] != arg(g, 3);
         g->samplers[a][b] = arg(g, 3);
         return result(g, S_OK, 16);
     }
     if (IS("SetTextureStageState") && a < 8 && b < 64) {
+        g->state_changes += g->stages[a][b] != arg(g, 3);
         g->stages[a][b] = arg(g, 3);
         return result(g, S_OK, 16);
     }

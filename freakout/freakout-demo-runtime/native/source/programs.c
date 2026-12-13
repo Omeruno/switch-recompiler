@@ -113,6 +113,7 @@ static uint32_t drop(Game *g, Program *program)
     if (!refs) {
         free(program->shader);
         release(g, program->data);
+        resource_retired(g, program->trace_id, program->handle, 10 + program->kind);
         release(g, program->handle);
         *program = (Program){0};
     }
@@ -133,7 +134,7 @@ static uint32_t create(Game *g, const void *source, size_t bytes, unsigned kind)
         memcpy(guest_pointer(data), source, bytes);
         Program *program = &g->programs[i];
         g->program_cache[program_cache_slot(handle)] = i;
-        *program = (Program){.handle = handle, .refs = 1, .bytes = bytes, .data = data, .kind = kind,
+        *program = (Program){.trace_id = ++g->next_resource, .handle = handle, .refs = 1, .bytes = bytes, .data = data, .kind = kind,
                              .source_index = -1};
         if (kind == VERTEX || kind == PIXEL)
             program->source_index = source_index(source, bytes);
@@ -294,6 +295,7 @@ static bool bind(Game *g, uint32_t *binding, uint32_t handle, unsigned kind)
         ++next->refs;
     if (previous)
         drop(g, previous);
+    g->state_changes += *binding != handle;
     *binding = handle;
     return true;
 }

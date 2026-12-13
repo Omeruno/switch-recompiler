@@ -74,6 +74,7 @@ struct NativeGpu {
     unsigned scene_x, scene_y, scene_width, scene_height;
     unsigned arena, cursor, upload_epoch, submitted_draws, frames, vertex_shader_draws;
     unsigned offscreen_draws, synchronous_submits;
+    uint64_t idle_ns, upload_flush_bytes;
     unsigned main_depth_draws, main_color_clears;
     uint32_t main_clear_color;
 #ifdef FO_STEAM_GPU_TEST
@@ -203,6 +204,7 @@ static bool submit_commands(struct NativeGpu *gpu)
     DkCmdList list = dkCmdBufFinishList(gpu->commands);
     if (!list)
         return false;
+    gpu->upload_flush_bytes += gpu->cursor;
     dkQueueSubmitCommands(gpu->queue, list);
     return !dkQueueIsInErrorState(gpu->queue);
 }
@@ -215,7 +217,9 @@ static bool submit(struct NativeGpu *gpu)
     if (!submit_commands(gpu))
         return false;
     ++gpu->synchronous_submits;
+    uint64_t idle = native_now_ns();
     dkQueueWaitIdle(gpu->queue);
+    gpu->idle_ns += native_now_ns() - idle;
     if (dkQueueIsInErrorState(gpu->queue))
         return false;
     if (timed)
@@ -523,7 +527,9 @@ bool gpu_present(Game *game)
     }
     if (!gpu->swapchain && !create_output(gpu))
         return gpu_fallback(game, "could not create the 720p swapchain");
+    uint64_t acquire = native_now_ns(), fence = 0;
     int slot = dkQueueAcquireImage(gpu->queue, gpu->swapchain);
+    acquire = native_now_ns() - acquire;
     if (slot < 0 || slot >= FRAME_COUNT)
         return gpu_fallback(game, "could not acquire a 720p output image");
 
@@ -552,16 +558,17 @@ bool gpu_present(Game *game)
     gpu->arena = (gpu->arena + 1) % FRAME_COUNT;
     if (gpu->frame_pending[gpu->arena]) {
         GpuTiming *sample = &gpu->timing[gpu->arena];
-        uint64_t wait_started = sample->frame ? native_now_ns() : 0;
+        uint64_t wait_started = native_now_ns();
         DkResult result = dkFenceWait(&gpu->frame_fences[gpu->arena], -1);
         if (result != DkResult_Success) {
             fprintf(game->log, "deko3d: fence wait failed at Present #%u with result %u\n",
                     game->presents, (unsigned)result);
             return false;
         }
+        fence = native_now_ns() - wait_started;
         gpu->frame_pending[gpu->arena] = false;
         if (sample->frame) {
-            uint64_t wait_ns = native_now_ns() - wait_started;
+            uint64_t wait_ns = fence;
             accumulate_gpu_time(gpu);
             if (sample->valid)
                 fprintf(game->log, "GPU timing Present #%u: %.2f ms across %u command lists, %.2f ms CPU fence wait\n",
@@ -570,6 +577,11 @@ bool gpu_present(Game *game)
         }
     }
     gpu->cursor = 0;
+    if (game->sample_cpu || !(game->presents % 30))
+        fprintf(game->log, "GPU flow #%u acquire=%.2f fence=%.2f idle=%.2f ms flush=%llu bytes draws=%u offscreen=%u\n",
+                game->presents, acquire/1e6, fence/1e6, gpu->idle_ns/1e6,
+                (unsigned long long)gpu->upload_flush_bytes, gpu->submitted_draws, gpu->offscreen_draws);
+    gpu->idle_ns = gpu->upload_flush_bytes = 0;
     ++gpu->frames;
     begin(gpu);
     if (gpu->frames == 1 || !(gpu->frames % 30))

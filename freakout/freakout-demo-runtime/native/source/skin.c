@@ -61,6 +61,7 @@ void skin_observe(Game *g)
             uint32_t partition;
             if (word(g, skin + 0x28, &partition) && !partition) {
                 ++g->software_skin_deforms;
+                g->trace_skin = skin;
                 g->software_skin_draw = g->draws + 1;
             }
         } else if (!observed(g, skin) && g->deformed_count < sizeof g->deformed_skins / sizeof *g->deformed_skins) {

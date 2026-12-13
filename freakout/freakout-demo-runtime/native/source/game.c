@@ -1,4 +1,5 @@
 #include "game.h"
+#include "trace.h"
 #include <dirent.h>
 #include <errno.h>
 #include <unistd.h>
@@ -156,6 +157,7 @@ static uint32_t heap_allocate(Heap *g, uint32_t size, SpanKind kind)
         uint32_t address = g->top;
         g->spans[g->span_count++] = (Span){address, size, kind};
         g->top += size;
+        ++g->allocations;
         return address;
     }
     uint32_t address = g->free_spans[fit].start;
@@ -164,6 +166,7 @@ static uint32_t heap_allocate(Heap *g, uint32_t size, SpanKind kind)
     uint32_t remaining = span->size - size;
     if (remaining && g->span_count == MAX_SPANS)
         return 0;
+    ++g->allocations;
     remove_free_span(g, fit);
     *span = (Span){address, size, kind};
     if (remaining) {
@@ -488,7 +491,15 @@ bool game_step(Game *game)
         skin_observe(game);
     // WinMain is recognized in the generated dispatcher once without skipping its body.
     uint64_t sampled = game->sample_cpu ? native_now_ns() : 0;
+#ifdef FO_STEAM_GPU_TEST
+    if (fo_trace_active)
+        trace_resume(game->current_thread);
+#endif
     uint32_t address = advance(game->low, game->runtime, &game->cpu);
+#ifdef FO_STEAM_GPU_TEST
+    if (fo_trace_active)
+        trace_pause(address, game->cpu.esp);
+#endif
     if (game->sample_cpu) {
         uint64_t now = native_now_ns();
         game->sampled_guest_ns += now - sampled;
@@ -525,10 +536,19 @@ bool game_step(Game *game)
     if (address >= API_BASE && !(address & 15) && (address - API_BASE) / 16 < game->import_count) {
         unsigned slot = (address - API_BASE) / 16;
         game->calls++;
+#ifdef FO_STEAM_GPU_TEST
+        ++game->api_counts[slot];
+#endif
         unsigned previous = game->current_thread;
         bool handled = dispatch_import(game, slot);
-        if (game->sample_cpu)
-            game->sampled_import_ns += native_now_ns() - sampled;
+        if (game->sample_cpu) {
+            uint64_t elapsed = native_now_ns() - sampled;
+            game->sampled_import_ns += elapsed;
+#ifdef FO_STEAM_GPU_TEST
+            if (fo_trace_active)
+                trace_api(slot, elapsed);
+#endif
+        }
         if (handled) {
             if (game->thread_count > 1 && previous == game->current_thread && ++game->import_slice >= 8192) {
                 ++game->clock;
