@@ -392,9 +392,17 @@ bool game_init(Game *game, const char *assets, FILE *log)
     game->assets = assets;
     game->log = log;
     game->low = calloc(1, LOW_SIZE);
+    if (!game->low) {
+        int error = errno;
+        game->stop = "guest allocation failed (low memory)";
+        fprintf(log, "Allocation failed region=guest bytes=%u errno=%d\n", (unsigned)LOW_SIZE, error);
+        return false;
+    }
     game->runtime = calloc(1, RUNTIME_SIZE);
-    if (!game->low || !game->runtime) {
-        game->stop = "guest allocation failed";
+    if (!game->runtime) {
+        int error = errno;
+        game->stop = "guest allocation failed (CRT)";
+        fprintf(log, "Allocation failed region=CRT bytes=%u errno=%d\n", (unsigned)RUNTIME_SIZE, error);
         return false;
     }
     for (size_t i = 0; i < COUNT(modules); ++i)

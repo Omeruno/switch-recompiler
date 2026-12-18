@@ -6,6 +6,8 @@
 #include <time.h>
 #ifdef __SWITCH__
 #include <switch.h>
+#include "session_log.h"
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "freakout_pad_nx.h"
@@ -177,8 +179,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.31 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.31.log"
+#define BUILD_NAME "FreakOut Steam 0.1.32 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.32.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -288,11 +290,37 @@ int main(void)
         assets = LOG_DIR;
 #endif
     mkdir(LOG_DIR, 0777);
+#ifdef FO_STEAM_GPU_TEST
+    FILE *log = session_log_open(LOG_PATH, 4L * 1024 * 1024);
+#else
     FILE *log = fopen(LOG_PATH, "w");
+#endif
     static char trace_buffer[32768];
     if (log)
         setvbuf(log, trace_buffer, _IOFBF, sizeof trace_buffer);
+#ifdef FO_STEAM_GPU_TEST
+    if (log) {
+        extern char *fake_heap_start, *fake_heap_end;
+        u64 total = 0, used = 0;
+        Result rt = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        Result ru = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        fprintf(log, "\n=== FreakOut session epoch=%lld ===\n", (long long)time(NULL));
+        fprintf(log, "Startup appletType=%d heapCapacity=%llu heapOverride=%u total=%llu "
+                "used=%llu rc=%x/%x gameBytes=%zu guestBytes=%u crtBytes=%u\n",
+                (int)appletGetAppletType(),
+                (unsigned long long)((uintptr_t)fake_heap_end - (uintptr_t)fake_heap_start),
+                (unsigned)envHasHeapOverride(), (unsigned long long)total, (unsigned long long)used,
+                (unsigned)rt, (unsigned)ru, sizeof(Game), (unsigned)LOW_SIZE, (unsigned)RUNTIME_SIZE);
+        fflush(log);
+    }
+#endif
     Game *game = calloc(1, sizeof *game);
+    bool allocation_failed = !game;
+    if (!game && log) {
+        int error = errno;
+        fprintf(log, "Allocation failed region=Game bytes=%zu errno=%d\n", sizeof *game, error);
+        fflush(log);
+    }
     if (game) {
         game->controller_enabled = FO_STEAM_EDITION && !(launch_buttons & HidNpadButton_R);
 #ifdef FO_STEAM_GPU_TEST
@@ -316,9 +344,11 @@ int main(void)
                     game->stop ? game->stop : "no rendered frame");
             fflush(log);
         }
+        allocation_failed = !game->low || !game->runtime;
         gpu_close(game);
         game_close(game);
     }
+    bool had_log = log != NULL;
     if (log)
         fclose(log);
     if (out.framebuffer_open)
@@ -328,8 +358,16 @@ int main(void)
     printf("FreakOut stopped at Present #%u.\n", game ? game->presents : 0);
     if (game && game->stop)
         printf("%s\n", game->stop);
+    if (allocation_failed) {
+        puts("Not enough memory to start FreakOut.");
+        if (appletGetAppletType() == AppletType_LibraryApplet)
+            puts("Launch hbmenu in full-memory application mode.");
+    }
     free(game);
-    puts("Details: " LOG_PATH);
+    if (had_log)
+        puts("Details: " LOG_PATH);
+    else
+        puts("Could not open diagnostic log.");
     puts("Press + to exit.");
     while (appletMainLoop()) {
         padUpdate(&out.pad);
