@@ -172,7 +172,89 @@ typedef struct {
     LocalProbe mesh;
     unsigned frame, poses, draws, mode;
     float world[3], dots[3], delta, scaled, wall;
+    float basis[3][3], turn[3];
+    bool neutral, valid, flip;
 } Snapshot;
+// Axis-angle in the previous local basis, degrees. Ignore scale/shear,
+// reflections, gaps and changes of mesh. The observed root is a render
+// transform and is not necessarily the rigid body used for contact solving.
+static float dot3(const float *a, const float *b)
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+static bool rigid(const float axes[3][3])
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        float length = dot3(axes[i], axes[i]);
+        float cross = dot3(axes[i], axes[(i + 1) % 3]);
+        if (!(fabsf(length - 1.f) < .002f && fabsf(cross) < .002f))
+            return false;
+    }
+    const float *a = axes[0], *b = axes[1], *c = axes[2];
+    return a[0]*(b[1]*c[2] - b[2]*c[1]) + a[1]*(b[2]*c[0] - b[0]*c[2]) +
+           a[2]*(b[0]*c[1] - b[1]*c[0]) > .99f;
+}
+
+static bool rotation(const Snapshot *p, Snapshot *s)
+{
+    if (!p->mesh.skin || p->frame + 1 != s->frame || p->mesh.skin != s->mesh.skin ||
+        p->mesh.count != s->mesh.count || !rigid(p->basis) || !rigid(s->basis))
+        return false;
+    float trace = 0.f, skew[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned j = (i + 1) % 3, k = (i + 2) % 3;
+        trace += dot3(p->basis[i], s->basis[i]);
+        skew[i] = dot3(p->basis[k], s->basis[j]) - dot3(p->basis[j], s->basis[k]);
+    }
+    float norm = sqrtf(dot3(skew, skew));
+    if (norm < 1e-5f && trace < 1.f)
+        return false; // ambiguous half turn
+    float scale = norm > 1e-5f ? 57.29578f * atan2f(norm, trace - 1.f) / norm : 28.64789f;
+    for (unsigned i = 0; i < 3; ++i)
+        s->turn[i] = skew[i] * scale;
+    return true;
+}
+
+static bool reversal(const Snapshot *p, const Snapshot *s)
+{
+    if (!p->valid || !s->valid)
+        return false;
+    float a = dot3(p->turn, p->turn), b = dot3(s->turn, s->turn);
+    return a >= 100.f && b >= 100.f && dot3(p->turn, s->turn) < -.8f * sqrtf(a*b);
+}
+
+static void turns(Game *g, const Snapshot *prev, Snapshot *s)
+{
+    static unsigned valid, missing, flips, neutral, spikes, short_steps, short_flips;
+    static float peak;
+    s->valid = rotation(prev, s);
+    s->flip = reversal(prev, s);
+    if (s->valid) {
+        ++valid;
+        float angle = sqrtf(dot3(s->turn, s->turn));
+        if (angle > peak)
+            peak = angle;
+        spikes += angle >= 15.f;
+        flips += s->flip;
+        neutral += s->flip && s->neutral && prev->neutral;
+        if (s->scaled > 0 && s->scaled <= 50.f) {
+            ++short_steps;
+            short_flips += s->flip;
+        }
+    } else if (s->poses || prev->poses) {
+        ++missing;
+    }
+    if (s->frame % 120)
+        return;
+    if (valid || missing)
+        fprintf(g->log, "Turns #%u pairs=%u excluded=%u over15=%u peakDeg=%.2f reversals=%u "
+                "neutral=%u scaledLE50=%u shortReversals=%u\n",
+                s->frame, valid, missing, spikes, peak, flips, neutral, short_steps, short_flips);
+    valid = missing = flips = neutral = spikes = short_steps = short_flips = 0;
+    peak = 0;
+}
+
 static void motion(Game *g, uint64_t ns, unsigned posed)
 {
     static Snapshot ring[4];
@@ -184,6 +266,10 @@ static void motion(Game *g, uint64_t ns, unsigned posed)
     if (posed && g->pose_frame == f) {
         memcpy(s->world, g->pose_position, sizeof s->world);
         memcpy(s->dots, g->pose_axis_cos, sizeof s->dots);
+        memcpy(s->basis, g->pose_axes, sizeof s->basis);
+        const FoXboxPad *pad = &g->pose_pad;
+        s->neutral = !pad->buttons && pad->lx == 0 && pad->ly == 0 && pad->rx == 0 &&
+                     pad->ry == 0 && !pad->left_trigger && !pad->right_trigger;
         s->delta = g->pose_guest_delta * 1000;
         uint32_t app = rd32(0x7016ac);
         if (app && app <= LOW_SIZE - 0x90)
@@ -191,7 +277,8 @@ static void motion(Game *g, uint64_t ns, unsigned posed)
         if (local.frame == f)
             s->mesh = local;
     }
-    bool changed = (posed && (s->dots[0] < .965926f || s->dots[1] < .965926f || s->dots[2] < .965926f)) ||
+    turns(g, prev, s);
+    bool changed = s->flip || (posed && (s->dots[0] < .965926f || s->dots[1] < .965926f || s->dots[2] < .965926f)) ||
                    (prev->poses && !posed);
     if (!(changed && f - last >= 30) && !(posed && f % 120 == 0))
         return;
@@ -201,6 +288,9 @@ static void motion(Game *g, uint64_t ns, unsigned posed)
         if (!a->frame)
             continue;
         LocalProbe *m = &a->mesh;
+        fprintf(g->log, "Root #%u valid=%u turnDeg=%.2f,%.2f,%.2f reversal=%u neutral=%u\n",
+                a->frame, (unsigned)a->valid, a->turn[0], a->turn[1], a->turn[2],
+                (unsigned)a->flip, (unsigned)a->neutral);
         fprintf(g->log, "Motion #%u trace=%u wall=%.2f dt=%.2f scaled=%.2f draws=%u poses=%u "
                 "world=%.3f,%.3f,%.3f dots=%.4f,%.4f,%.4f mesh=%08x/%u "
                 "local=%.3f,%.3f,%.3f/%.3f,%.3f,%.3f/%.3f,%.3f,%.3f\n",

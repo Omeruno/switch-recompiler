@@ -1,5 +1,17 @@
 # FreakOut Native Demo 1.1.0
 
+## Steam GPU 0.1.31
+
+База 1e63d56. Сначала подготовьте чистые generated-steam и GPU-программы двумя командами генерации из следующего раздела. Если уже есть нетронутые исходники 0.1.30 с профилем, начните со второй команды ниже. Повторно менять готовую таблицу блоков нельзя.
+
+```sh
+python native/profile_blocks.py native/generated-steam
+python native/fast_blocks.py native/generated-steam
+make -C native EDITION=steam STEAM_GPU=1 BUILD=build-steam-gpu-031 TARGET=FreakOutSteamProfile031 -j8
+```
+
+Первый запуск без модификаторов. Файл `switch/FreakOutSteam/diagnostic-gpu-0.1.31.log` перезаписывается при каждом старте. Чтобы отключить подробную выборку CALL/RET, удерживайте Y при запуске. Для сопоставления двух версий оставьте одинаковые настройки и тот же участок. [Диагностика](../../../docs/PERFORMANCE.md) и [проверки](../../../docs/TEST_RESULTS.md).
+
 ## Диагностическая сборка Steam
 
 Для воспроизведения сборки с маршрутом подтверждения используй совместимый

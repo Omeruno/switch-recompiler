@@ -1,4 +1,4 @@
-"""Aggregate sampled guest self times for a chosen interval of a 0.1.29 or 0.1.30 log."""
+"""Aggregate sampled guest self times for a chosen interval of a 0.1.29–0.1.31 log."""
 import argparse
 from collections import Counter
 from pathlib import Path
