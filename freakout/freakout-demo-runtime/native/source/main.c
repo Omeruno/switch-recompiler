@@ -1,5 +1,6 @@
 #include "game.h"
 #include "trace.h"
+#include "budget.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -50,6 +51,7 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #ifdef FO_STEAM_GPU_TEST
     unsigned last_pose_sample = 0;
     fo_trace_active = 0;
+    budget_begin(g);
     fprintf(log, "Profile: %s, guest resolution from %s\n",
             g->skip_call_trace ? "control" : "CALL/RET each 120th Present",
             g->prefer_720p ? "720p override" : "config.cfg");
@@ -108,6 +110,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                         (unsigned)g->pose_pad.buttons, (double)g->pose_guest_delta * 1000, frame_ns[frame] / 1e6);
                 last_pose_sample = g->presents;
             }
+            budget_end_frame(g, frame_ns[frame], presentation_start - audio_start,
+                             now - presentation_start, posed);
             trace_frame(g, frame_ns[frame], posed);
             if (g->sample_cpu) {
                 fprintf(log, "CPU sample at Present #%u: %.2f ms translated x86, %.2f ms native imports including render setup\n",
@@ -152,6 +156,9 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                 presentation_ns = 0;
                 input_ns = 0;
             }
+#ifdef FO_STEAM_GPU_TEST
+            budget_report_cost(native_now_ns() - now);
+#endif
         } else if (++progress >= 2000000) {
             g->stop = "no Present within the dispatch budget";
             break;
@@ -170,8 +177,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.29 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.29.log"
+#define BUILD_NAME "FreakOut Steam 0.1.30 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.30.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -202,7 +209,6 @@ static bool poll_switch(Game *game, void *data)
     if (pressed) {
         fprintf(game->log, "Pad down %016llx at Present #%u, guest PC %08x\n",
                 (unsigned long long)pressed, game->presents, game->cpu.eip);
-        fflush(game->log);
     }
     const int sticks[] = {xbox.lx, xbox.ly, xbox.rx, xbox.ry};
     unsigned directions = 0;
@@ -212,7 +218,6 @@ static bool poll_switch(Game *game, void *data)
         out->stick_directions = directions;
         fprintf(game->log, "Sticks %d,%d %d,%d at Present #%u, guest PC %08x, DirectInput acquired=%d\n",
                 xbox.lx, xbox.ly, xbox.rx, xbox.ry, game->presents, game->cpu.eip, game->controller_acquired);
-        fflush(game->log);
     }
 #endif
     if ((xbox.buttons & (FO_XBOX_BACK | FO_XBOX_START)) == (FO_XBOX_BACK | FO_XBOX_START))
@@ -284,6 +289,9 @@ int main(void)
 #endif
     mkdir(LOG_DIR, 0777);
     FILE *log = fopen(LOG_PATH, "w");
+    static char trace_buffer[32768];
+    if (log)
+        setvbuf(log, trace_buffer, _IOFBF, sizeof trace_buffer);
     Game *game = calloc(1, sizeof *game);
     if (game) {
         game->controller_enabled = FO_STEAM_EDITION && !(launch_buttons & HidNpadButton_R);

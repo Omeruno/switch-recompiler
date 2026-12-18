@@ -59,7 +59,7 @@ typedef struct {
 typedef struct {
     uint32_t handle, refs, bytes, data, usage, format, pool, kind, lock_start, lock_size;
     uint64_t revision;
-    uint32_t trace_id;
+    uint32_t trace_id, lock_flags;
     bool locked;
 } Buffer;
 typedef struct {
@@ -97,6 +97,12 @@ typedef struct {
     unsigned calls, presents, clears, clear_features, draws, frame_draws, presented_draws, program_draws;
     uint64_t render_ns;
     uint64_t sampled_guest_ns, sampled_import_ns;
+    uint64_t gpu_wait_ns;
+    uint32_t pad_last;
+    struct {
+        unsigned reads, down, up, held, vb, ib, readonly, discard, nooverwrite, rejects;
+        uint64_t written;
+    } stats;
     bool sample_cpu, skip_call_trace;
 #ifdef FO_STEAM_GPU_TEST
     unsigned api_counts[MAX_IMPORTS];

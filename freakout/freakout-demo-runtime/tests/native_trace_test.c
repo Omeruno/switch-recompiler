@@ -21,6 +21,7 @@ int main(void)
     assert(lookup(0x401000)->ns == 30 && lookup(0x402000)->ns == 8);
     assert(lookup(0x403000)->ns == 20);
     assert(!profile.threads[0].depth && !profile.threads[1].depth);
+    assert(profile.threads[0].ns == 43 && profile.threads[1].ns == 20);
     assert(!profile.dropped && !profile.unwinds);
     return 0;
 }

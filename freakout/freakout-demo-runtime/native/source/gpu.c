@@ -24,6 +24,7 @@ typedef struct {
     unsigned width, height, levels;
     DkImageFormat format;
     bool target, rendered;
+    unsigned retire_arena, id, last_frame;
 } GpuTexture;
 
 typedef struct {
@@ -33,6 +34,7 @@ typedef struct {
     unsigned width, height;
     DkImageFormat format;
     bool rendered;
+    unsigned retire_arena, id, last_frame;
 } GpuDepth;
 
 typedef struct {
@@ -50,7 +52,17 @@ typedef struct {
     bool valid;
 } GpuTiming;
 
+typedef struct ExtraCommands {
+    struct ExtraCommands *next;
+    DkMemBlock block;
+} ExtraCommands;
+
 struct NativeGpu {
+    Game *owner;
+    ExtraCommands *extras[FRAME_COUNT];
+    unsigned extensions, retired, reclaimed, serial;
+    uint64_t allocated, high_water;
+    unsigned submitted[FRAME_COUNT];
     DkDevice device;
     DkQueue queue;
     DkSwapchain swapchain;
@@ -94,7 +106,83 @@ static DkMemBlock memory(struct NativeGpu *gpu, unsigned size, unsigned flags)
     DkMemBlockMaker maker;
     dkMemBlockMakerDefaults(&maker, gpu->device, align_up(size, DK_MEMBLOCK_ALIGNMENT));
     maker.flags = flags;
-    return dkMemBlockCreate(&maker);
+    DkMemBlock block = dkMemBlockCreate(&maker);
+    if (block) {
+        gpu->allocated += dkMemBlockGetSize(block);
+        if (gpu->allocated > gpu->high_water)
+            gpu->high_water = gpu->allocated;
+    } else {
+        fprintf(gpu->owner->log, "GPU allocation failed #%u requested=%u current=%llu\n",
+                gpu->owner->presents + 1, size, (unsigned long long)gpu->allocated);
+        fflush(gpu->owner->log);
+    }
+    return block;
+}
+
+static void destroy_block(struct NativeGpu *gpu, DkMemBlock block)
+{
+    gpu->allocated -= dkMemBlockGetSize(block);
+    dkMemBlockDestroy(block);
+}
+
+// deko3d asks for more storage while a list is being recorded. Submitting or
+// clearing that list inside the callback would invalidate the writer.
+static void extend_commands(void *user, DkCmdBuf commands, size_t minimum)
+{
+    struct NativeGpu *gpu = user;
+    ExtraCommands *page = minimum <= UINT32_MAX - DK_MEMBLOCK_ALIGNMENT ?
+                          malloc(sizeof *page) : NULL;
+    if (page) {
+        page->block = memory(gpu, minimum > COMMAND_BYTES ? (unsigned)minimum : COMMAND_BYTES, upload_flags);
+        if (page->block) {
+            page->next = gpu->extras[gpu->arena];
+            gpu->extras[gpu->arena] = page;
+            dkCmdBufAddMemory(commands, page->block, 0, dkMemBlockGetSize(page->block));
+            if (++gpu->extensions == 1) {
+                fprintf(gpu->owner->log, "GPU first extension #%u arena=%u requested=%zu bytes=%u\n",
+                        gpu->owner->presents + 1, gpu->arena, minimum, dkMemBlockGetSize(page->block));
+                fflush(gpu->owner->log);
+            }
+            return;
+        }
+        free(page);
+    }
+    // deko3d has no recoverable error return for this callback.
+    fprintf(gpu->owner->log, "GPU command storage exhausted #%u arena=%u requested=%zu\n",
+            gpu->owner->presents + 1, gpu->arena, minimum);
+    fflush(gpu->owner->log);
+}
+
+static void reclaim(struct NativeGpu *gpu, unsigned arena)
+{
+    while (gpu->extras[arena]) {
+        ExtraCommands *page = gpu->extras[arena];
+        gpu->extras[arena] = page->next;
+        destroy_block(gpu, page->block);
+        free(page);
+    }
+    if (!gpu->retired)
+        return;
+    for (unsigned i = 0; i < MAX_GPU_TEXTURES; ++i) {
+        GpuTexture *entry = &gpu->textures[i];
+        if (entry->retire_arena == arena + 1) {
+            if (entry->memory)
+                destroy_block(gpu, entry->memory);
+            *entry = (GpuTexture){0};
+            --gpu->retired;
+            ++gpu->reclaimed;
+        }
+    }
+    for (unsigned i = 0; i < MAX_SURFACES; ++i) {
+        GpuDepth *entry = &gpu->offscreen_depth[i];
+        if (entry->retire_arena == arena + 1) {
+            if (entry->memory)
+                destroy_block(gpu, entry->memory);
+            *entry = (GpuDepth){0};
+            --gpu->retired;
+            ++gpu->reclaimed;
+        }
+    }
 }
 
 static DkMemBlock image_levels(struct NativeGpu *gpu, DkImage *target, unsigned width, unsigned height,
@@ -205,6 +293,11 @@ static bool submit_commands(struct NativeGpu *gpu)
     if (!list)
         return false;
     gpu->upload_flush_bytes += gpu->cursor;
+    if (!gpu->serial && !gpu->synchronous_submits) {
+        fprintf(gpu->owner->log, "GPU first submit #%u arena=%u uploads=%u\n",
+                gpu->owner->presents + 1, gpu->arena, gpu->cursor);
+        fflush(gpu->owner->log);
+    }
     dkQueueSubmitCommands(gpu->queue, list);
     return !dkQueueIsInErrorState(gpu->queue);
 }
@@ -224,6 +317,9 @@ static bool submit(struct NativeGpu *gpu)
         return false;
     if (timed)
         accumulate_gpu_time(gpu);
+    dkCmdBufClear(gpu->commands);
+    for (unsigned i = 0; i < FRAME_COUNT; ++i)
+        reclaim(gpu, i);
     gpu->cursor = 0;
     begin(gpu);
     return true;
@@ -290,6 +386,7 @@ bool gpu_start(Game *game)
     if (!gpu)
         return false;
     game->gpu = gpu;
+    gpu->owner = game;
     gpu->scene_width = HD_WIDTH;
     gpu->scene_height = HD_WIDTH * game->back.height / game->back.width;
     if (gpu->scene_height > HD_HEIGHT) {
@@ -313,6 +410,8 @@ bool gpu_start(Game *game)
     queue.flags = DkQueueFlags_Graphics;
     DkCmdBufMaker commands;
     dkCmdBufMakerDefaults(&commands, gpu->device);
+    commands.userData = gpu;
+    commands.cbAddMem = extend_commands;
     gpu->queue = dkQueueCreate(&queue);
     gpu->commands = dkCmdBufCreate(&commands);
     gpu->commands_memory = memory(gpu, COMMAND_BYTES * FRAME_COUNT, upload_flags);
@@ -370,27 +469,29 @@ void gpu_close(Game *game)
     if (gpu->queue)
         dkQueueWaitIdle(gpu->queue);
     if (gpu->timers)
-        dkMemBlockDestroy(gpu->timers);
+        destroy_block(gpu, gpu->timers);
     if (gpu->swapchain)
         dkSwapchainDestroy(gpu->swapchain);
     if (gpu->commands)
         dkCmdBufDestroy(gpu->commands);
     if (gpu->queue)
         dkQueueDestroy(gpu->queue);
+    for (unsigned i = 0; i < FRAME_COUNT; ++i)
+        reclaim(gpu, i);
     for (unsigned i = 0; i < MAX_GPU_TEXTURES; ++i)
         if (gpu->textures[i].memory)
-            dkMemBlockDestroy(gpu->textures[i].memory);
+            destroy_block(gpu, gpu->textures[i].memory);
     for (unsigned i = 0; i < COUNT(gpu->offscreen_depth); ++i)
         if (gpu->offscreen_depth[i].memory)
-            dkMemBlockDestroy(gpu->offscreen_depth[i].memory);
+            destroy_block(gpu, gpu->offscreen_depth[i].memory);
     for (unsigned i = 0; i < FRAME_COUNT; ++i)
         if (gpu->output_memory[i])
-            dkMemBlockDestroy(gpu->output_memory[i]);
+            destroy_block(gpu, gpu->output_memory[i]);
     const DkMemBlock blocks[] = {gpu->commands_memory, gpu->upload, gpu->readback, gpu->code,
                                  gpu->descriptors, gpu->color_memory, gpu->depth_memory};
     for (unsigned i = 0; i < COUNT(blocks); ++i)
         if (blocks[i])
-            dkMemBlockDestroy(blocks[i]);
+            destroy_block(gpu, blocks[i]);
     if (gpu->device)
         dkDeviceDestroy(gpu->device);
     free(gpu);
@@ -514,7 +615,7 @@ static bool download(struct NativeGpu *gpu, const DkImage *image, unsigned width
             memcpy(destination, pixels, bytes);
         }
     }
-    dkMemBlockDestroy(storage);
+    destroy_block(gpu, storage);
     return copied;
 }
 
@@ -550,6 +651,7 @@ bool gpu_present(Game *game)
     }
     dkQueueSignalFence(gpu->queue, &gpu->frame_fences[gpu->arena], false);
     gpu->frame_pending[gpu->arena] = true;
+    gpu->submitted[gpu->arena] = ++gpu->serial;
     dkQueuePresentImage(gpu->queue, gpu->swapchain, slot);
     if (dkQueueIsInErrorState(gpu->queue)) {
         fprintf(game->log, "deko3d: queue failed after present at Present #%u\n", game->presents);
@@ -567,6 +669,13 @@ bool gpu_present(Game *game)
         }
         fence = native_now_ns() - wait_started;
         gpu->frame_pending[gpu->arena] = false;
+        dkCmdBufClear(gpu->commands);
+        reclaim(gpu, gpu->arena);
+        if (gpu->submitted[gpu->arena] == 1 || game->sample_cpu)
+            fprintf(game->log, "GPU completed #%u fence=%u arena=%u pendingRelease=%u reclaimed=%u "
+                    "owned=%llu peak=%llu extraCommandPages=%u\n", game->presents,
+                    gpu->submitted[gpu->arena], gpu->arena, gpu->retired, gpu->reclaimed,
+                    (unsigned long long)gpu->allocated, (unsigned long long)gpu->high_water, gpu->extensions);
         if (sample->frame) {
             uint64_t wait_ns = fence;
             accumulate_gpu_time(gpu);
@@ -581,6 +690,7 @@ bool gpu_present(Game *game)
         fprintf(game->log, "GPU flow #%u acquire=%.2f fence=%.2f idle=%.2f ms flush=%llu bytes draws=%u offscreen=%u\n",
                 game->presents, acquire/1e6, fence/1e6, gpu->idle_ns/1e6,
                 (unsigned long long)gpu->upload_flush_bytes, gpu->submitted_draws, gpu->offscreen_draws);
+    game->gpu_wait_ns = acquire + fence + gpu->idle_ns;
     gpu->idle_ns = gpu->upload_flush_bytes = 0;
     ++gpu->frames;
     begin(gpu);
@@ -712,16 +822,21 @@ static int texture(Game *game, const Surface *source, bool as_target)
         for (i = 0; i < MAX_GPU_TEXTURES; ++i) {
             if (gpu->textures[i].surface == source)
                 break;
-            if (!gpu->textures[i].surface && available == MAX_GPU_TEXTURES)
+            if (!gpu->textures[i].surface && !gpu->textures[i].retire_arena && available == MAX_GPU_TEXTURES)
                 available = i;
         }
         if (i == MAX_GPU_TEXTURES)
             i = available;
     }
+    if (i == MAX_GPU_TEXTURES && gpu->retired && submit(gpu)) {
+        for (i = 0; i < MAX_GPU_TEXTURES && gpu->textures[i].surface; ++i) {}
+    }
     if (i == MAX_GPU_TEXTURES)
         return -1;
     GpuTexture *entry = &gpu->textures[i];
-    if (entry->surface == source && (entry->rendered ||
+    entry->last_frame = game->presents + 1;
+    entry->id = source->trace_id;
+    if (entry->surface == source && ((entry->rendered && entry->generations[0] == source->gpu_generation) ||
         (source->gpu_generation && entry->checked_generation == game->texture_generation))) {
         *cached = i + 1;
         return i;
@@ -737,7 +852,7 @@ static int texture(Game *game, const Surface *source, bool as_target)
                           entry->levels != levels)) {
         if (!submit(gpu))
             return -1;
-        dkMemBlockDestroy(entry->memory);
+        destroy_block(gpu, entry->memory);
         entry->memory = NULL;
         memset(entry->generations, 0, sizeof entry->generations);
     }
@@ -781,19 +896,30 @@ static GpuDepth *depth_target(struct NativeGpu *gpu, Surface *surface)
     GpuDepth *entry = NULL;
     for (unsigned i = 0; i < COUNT(gpu->offscreen_depth); ++i) {
         GpuDepth *current = &gpu->offscreen_depth[i];
-        if (current->surface == surface)
+        if (current->surface == surface) {
+            current->last_frame = gpu->owner->presents + 1;
             return current;
-        if (!entry && !current->surface)
+        }
+        if (!entry && !current->surface && !current->retire_arena)
             entry = current;
+    }
+    if (!entry && gpu->retired && submit(gpu)) {
+        for (unsigned i = 0; i < MAX_SURFACES; ++i)
+            if (!gpu->offscreen_depth[i].surface) {
+                entry = &gpu->offscreen_depth[i];
+                break;
+            }
     }
     if (!entry)
         return NULL;
+    entry->id = surface->trace_id;
+    entry->last_frame = gpu->owner->presents + 1;
     DkImageFormat format = depth_format(surface);
     if (entry->memory && (entry->format != format || entry->width != surface->width ||
                           entry->height != surface->height)) {
         if (!submit(gpu))
             return NULL;
-        dkMemBlockDestroy(entry->memory);
+        destroy_block(gpu, entry->memory);
         entry->memory = NULL;
     }
     if (!entry->memory) {
@@ -860,6 +986,13 @@ void gpu_release_surface(Game *game, const Surface *surface)
     for (unsigned i = 0; i < MAX_GPU_TEXTURES; ++i) {
         GpuTexture *entry = &gpu->textures[i];
         if (entry->surface == surface) {
+            // A fence for the current batch covers all earlier uses on this queue.
+            entry->retire_arena = gpu->arena + 1;
+            ++gpu->retired;
+            if (surface->usage & 3)
+                fprintf(game->log, "GPU retire #%u color id=%u last=%u slot=%u fence=%u bytes=%u\n",
+                        game->presents + 1, entry->id, entry->last_frame, i, gpu->serial + 1,
+                        entry->memory ? dkMemBlockGetSize(entry->memory) : 0);
             entry->surface = NULL;
             entry->checked_generation = 0;
             memset(entry->generations, 0, sizeof entry->generations);
@@ -871,6 +1004,13 @@ void gpu_release_surface(Game *game, const Surface *surface)
     for (unsigned i = 0; i < COUNT(gpu->offscreen_depth); ++i) {
         GpuDepth *entry = &gpu->offscreen_depth[i];
         if (entry->surface == surface) {
+            // A fence for the current batch covers all earlier uses on this queue.
+            entry->retire_arena = gpu->arena + 1;
+            ++gpu->retired;
+            if (surface->usage & 3)
+                fprintf(game->log, "GPU retire #%u depth id=%u last=%u slot=%u fence=%u bytes=%u\n",
+                        game->presents + 1, entry->id, entry->last_frame, i, gpu->serial + 1,
+                        entry->memory ? dkMemBlockGetSize(entry->memory) : 0);
             entry->surface = NULL;
             entry->rendered = false;
             bound |= gpu->target_depth == &entry->image;

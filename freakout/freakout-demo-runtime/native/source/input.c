@@ -187,6 +187,19 @@ static bool controller_state(Game *g, unsigned bytes, uint32_t address)
         pressed[i] = pad->buttons & buttons[i] ? 0x80 : 0;
     pressed[10] = pad->left_trigger > 127 ? 0x80 : 0;
     pressed[11] = pad->right_trigger > 127 ? 0x80 : 0;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < 12; ++i)
+        mask |= (uint32_t)(pressed[i] != 0) << i;
+    ++g->stats.reads;
+    g->stats.down += __builtin_popcount(mask & ~g->pad_last);
+    g->stats.up += __builtin_popcount(g->pad_last & ~mask);
+    g->stats.held += !!(mask & g->pad_last);
+#ifdef FO_STEAM_GPU_TEST
+    if (mask != g->pad_last && g->stats.down + g->stats.up <= 24)
+        fprintf(g->log, "Pad state #%u caller=%08x prev=%03x now=%03x read=%u\n",
+                g->presents + 1, rd32(g->cpu.esp), g->pad_last, mask, g->stats.reads);
+#endif
+    g->pad_last = mask;
     memcpy(out, state, bytes);
     return result(g, 0, 12);
 }

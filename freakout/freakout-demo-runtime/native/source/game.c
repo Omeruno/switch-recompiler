@@ -428,6 +428,9 @@ bool game_init(Game *game, const char *assets, FILE *log)
     game->resources.top = RESOURCE_HEAP_START;
     game->resources.limit = LOW_SIZE;
     game->cpu.esp = STACK;
+#ifdef FO_X87_RC
+    game->cpu.fo_control = 0x9001fu;
+#endif
     game->cpu.eip = FO_PE_ENTRY;
     game->random = 1;
     game->thread_count = 1;

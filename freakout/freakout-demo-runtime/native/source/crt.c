@@ -539,8 +539,19 @@ bool crt_dispatch(Game *g, const Import *call)
         return result(g, 0, 0);
     }
     if (IS("_controlfp")) {
+#ifdef FO_X87_RC
+        uint32_t flags = (g->cpu.fo_control & ~arg(g, 1)) | (a & arg(g, 1));
+#ifdef FO_STEAM_GPU_TEST
+        static unsigned changes;
+        if (flags != g->cpu.fo_control && changes++ < 32)
+            fprintf(g->log, "FPControl #%u thread=%u caller=%08x old=%08x new=%08x mask=%08x\n",
+                    g->presents + 1, g->current_thread, rd32(g->cpu.esp), g->cpu.fo_control, flags, arg(g, 1));
+#endif
+        g->cpu.fo_control = flags;
+#else
         uint32_t flags = (rd32(BSS + 0x24) & ~arg(g, 1)) | (a & arg(g, 1));
         wr32(BSS + 0x24, flags);
+#endif
         return result(g, flags, 0);
     }
     if (IS("_onexit"))

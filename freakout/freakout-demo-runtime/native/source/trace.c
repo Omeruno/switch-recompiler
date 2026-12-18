@@ -8,7 +8,7 @@ unsigned fo_trace_active;
 // with empty stacks: do not infer a caller for code already in progress.
 typedef struct { uint64_t ns; uint32_t pc, calls; } Cost;
 typedef struct { Cost *cost; uint32_t sp; } Level;
-typedef struct { Level level[256]; unsigned depth; } Stack;
+typedef struct { Level level[256]; unsigned depth; uint64_t ns; } Stack;
 static struct {
     Stack threads[MAX_THREADS], *current;
     Cost functions[16384], api[MAX_IMPORTS];
@@ -33,6 +33,7 @@ static Cost *lookup(uint32_t pc)
 static void charge(Stack *stack)
 {
     uint64_t elapsed = native_now_ns() - profile.start;
+    stack->ns += elapsed;
     Cost *c = stack->depth ? stack->level[stack->depth - 1].cost : NULL;
     if (c)
         c->ns += elapsed;
@@ -107,10 +108,14 @@ static void rank(Cost **top, unsigned n, Cost *c)
 static void report(Game *g, uint64_t frame_ns)
 {
     Cost *top[24] = {0}, *api[10] = {0};
+    uint64_t skin = 0, quaternion = 0, timer = 0;
     uint64_t attributed = 0, group[8] = {0}, sync = 0;
     for (unsigned i = 0; i < 16384; ++i) {
         Cost *c = profile.functions + i;
         attributed += c->ns;
+        if (c->pc == FO_SKIN_DEFORM) skin = c->ns;
+        if (c->pc == 0x524f60) quaternion = c->ns;
+        if (c->pc == 0x574990) timer = c->ns;
         rank(top, 24, c);
     }
     for (unsigned i = 0; i < g->import_count; ++i) {
@@ -131,6 +136,12 @@ static void report(Game *g, uint64_t frame_ns)
             g->sampled_guest_ns/1e6, attributed/1e6, profile.unknown/1e6, g->sampled_import_ns/1e6,
             group[1]/1e6, group[2]/1e6, group[3]/1e6, group[4]/1e6, group[5]/1e6, group[6]/1e6,
             group[7]/1e6, sync/1e6, profile.populated, profile.dropped, profile.unwinds);
+    fprintf(g->log, "Guest #%u self_us skin=%.1f matrixQuat=%.1f timer=%.1f active_us",
+            g->presents, skin/1e3, quaternion/1e3, timer/1e3);
+    for (unsigned i = 0; i < MAX_THREADS; ++i)
+        if (profile.threads[i].ns)
+            fprintf(g->log, " t%u=%.1f", i, profile.threads[i].ns/1e3);
+    fputc('\n', g->log);
     fprintf(g->log, "HotX86 #%u pc:self_us:calls", g->presents);
     for (unsigned i = 0; i < 24 && top[i]; ++i)
         fprintf(g->log, " %08x:%.1f:%u", top[i]->pc, top[i]->ns/1e3, top[i]->calls);
@@ -293,6 +304,8 @@ void trace_frame(Game *g, uint64_t frame_ns, unsigned posed)
             if (!strcmp(api->name, "AddRef")) adds += count;
             if (!strcmp(api->name, "Release")) drops += count;
             if (count < 4 || !strncmp(api->name, "Get", 3) ||
+                strstr(api->name, "StateBlock") || strstr(api->name, "Effect") ||
+                strstr(api->name, "Acquire") || strstr(api->name, "Poll") ||
                 strstr(api->name, "Reset") || strstr(api->name, "Cooperative") ||
                 strstr(api->name, "Reverb") || strstr(api->name, "Wait") ||
                 strstr(api->name, "CriticalSection") || strstr(api->name, "Time") ||

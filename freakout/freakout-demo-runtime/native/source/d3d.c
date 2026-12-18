@@ -11,7 +11,7 @@
 #define MODULE 0x2d390001u
 #define IS(s) (!strcmp(name, (s)))
 
-enum { LOCK_READONLY = 0x10, LOCK_DISCARD = 0x2000 };
+enum { LOCK_READONLY = 0x10, LOCK_NOOVERWRITE = 0x1000, LOCK_DISCARD = 0x2000 };
 
 static void caps(uint32_t address, uint32_t adapter, uint32_t type)
 {
@@ -592,11 +592,24 @@ static bool buffer(Game *g, const char *name)
     }
     if (IS("Lock")) {
         uint32_t offset = arg(g, 1), size = arg(g, 2), output = arg(g, 3);
-        if (b->locked || !output || offset > b->bytes || size > b->bytes - offset)
+        uint32_t flags = arg(g, 4);
+        if (b->locked || !output || !game_bytes(g, output, 4) || offset > b->bytes ||
+            size > b->bytes - offset ||
+            ((flags & LOCK_DISCARD) && (flags & (LOCK_READONLY | LOCK_NOOVERWRITE)))) {
+            ++g->stats.rejects;
             return result(g, INVALID_CALL, 20);
+        }
         b->locked = true;
+        b->lock_flags = flags;
+        g->stats.vb += b->kind == 6;
+        g->stats.ib += b->kind != 6;
+        g->stats.readonly += !!(flags & LOCK_READONLY);
+        g->stats.nooverwrite += !!(flags & LOCK_NOOVERWRITE);
+        g->stats.discard += !!(flags & LOCK_DISCARD);
         b->lock_start = offset;
         b->lock_size = size ? size : b->bytes - offset;
+        if (!(flags & LOCK_READONLY))
+            g->stats.written += b->lock_size;
         wr32(output, b->data + offset);
         return result(g, S_OK, 20);
     }
@@ -604,7 +617,9 @@ static bool buffer(Game *g, const char *name)
         if (!b->locked)
             return result(g, INVALID_CALL, 4);
         b->locked = false;
-        b->revision = ++g->buffer_revision;
+        if (!(b->lock_flags & LOCK_READONLY))
+            b->revision = ++g->buffer_revision;
+        b->lock_flags = 0;
         return result(g, S_OK, 4);
     }
     return false;

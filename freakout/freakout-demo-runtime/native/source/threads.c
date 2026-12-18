@@ -217,6 +217,9 @@ static bool create_thread(Game *g)
     t->stack_base = stack;
     t->cpu.esp = ((stack + size) & ~15u) - 8;
     t->cpu.eip = entry;
+#ifdef FO_X87_RC
+    t->cpu.fo_control = 0x9001fu;
+#endif
     t->suspended = flags & 4;
     t->open = true;
     wr32(t->cpu.esp, THREAD_RETURN);

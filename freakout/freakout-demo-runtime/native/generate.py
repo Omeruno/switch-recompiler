@@ -260,6 +260,9 @@ def main():
     (options.out / 'reference.json').write_text(json.dumps(reference, indent=2) + '\n')
     emit(boot, options.pcrecomp.resolve(), options.out, standalone=False, close_local_branches=menu or steam,
          native_memory=0x0c000000 if menu or steam else 0x08000000, static_coverage=options.steam_static_coverage)
+    if steam:
+        from x87 import configure
+        configure(options.out)
 
 
 if __name__ == '__main__':
