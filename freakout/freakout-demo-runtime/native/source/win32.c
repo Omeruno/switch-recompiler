@@ -11,6 +11,80 @@ static uint64_t performance_counter(const Game *g)
     return g->presents < 136 ? 1 : 1 + (uint64_t)(g->presents - 136) * 16667;
 }
 
+enum { WM_DESTROY = 2, WM_NCDESTROY = 0x82, INVALID_HWND = 1400, NO_QUOTA = 1816 };
+
+static GuestWindow *window(Game *g, uint32_t hwnd)
+{
+    uint32_t index = hwnd - 0x200;
+    return index < g->window_count && g->windows[index].proc ? &g->windows[index] : NULL;
+}
+
+bool window_post(Game *g, FreakOutMessage msg)
+{
+    GuestWindow *w = window(g, msg.hwnd);
+    GuestThread *caller = &g->threads[g->current_thread];
+    if (msg.hwnd && !w) {
+        caller->last_error = INVALID_HWND;
+        return false;
+    }
+    GuestThread *target = w ? &g->threads[w->owner] : caller;
+    if (!freakout_post_message(&target->messages, msg)) {
+        caller->last_error = NO_QUOTA;
+        return false;
+    }
+    return true;
+}
+
+static void enter_proc(Game *g, const WindowCall *frame, uint32_t id, uint32_t wp, uint32_t lp)
+{
+    uint32_t args[] = {WINDOW_RETURN, frame->hwnd, id, wp, lp};
+    g->cpu.esp = frame->stack - sizeof args;
+    memcpy(guest_pointer(g->cpu.esp), args, sizeof args);
+    g->cpu.eip = frame->proc;
+}
+
+static bool invoke(Game *g, FreakOutMessage msg, unsigned pop, bool destroy)
+{
+    GuestThread *t = &g->threads[g->current_thread];
+    GuestWindow *w = window(g, msg.hwnd);
+    if (!w || (destroy && w->destroying)) {
+        if (msg.hwnd || destroy)
+            t->last_error = INVALID_HWND;
+        return result(g, 0, pop);
+    }
+    if (w->owner != g->current_thread || t->depth >= sizeof t->callbacks / sizeof *t->callbacks ||
+        g->cpu.esp < 20 || !game_bytes(g, g->cpu.esp - 20, 24))
+        return false;
+    WindowCall *frame = &t->callbacks[t->depth++];
+    *frame = (WindowCall){.stack=g->cpu.esp, .ret=rd32(g->cpu.esp), .pop=pop,
+                          .hwnd=msg.hwnd, .proc=w->proc, .stage=destroy ? WM_DESTROY : 0};
+    if (destroy)
+        w->destroying = true;
+    enter_proc(g, frame, msg.message, msg.wparam, msg.lparam);
+    return true;
+}
+
+bool window_return(Game *g)
+{
+    GuestThread *t = &g->threads[g->current_thread];
+    if (!t->depth)
+        return false;
+    WindowCall *frame = &t->callbacks[t->depth - 1];
+    if (frame->stage == WM_DESTROY) {
+        frame->stage = WM_NCDESTROY;
+        enter_proc(g, frame, WM_NCDESTROY, 0, 0);
+        return true;
+    }
+    if (frame->stage == WM_NCDESTROY) {
+        g->windows[frame->hwnd - 0x200] = (GuestWindow){0};
+        g->cpu.eax = 1;
+    }
+    --t->depth;
+    g->cpu.esp = frame->stack + 4 + frame->pop;
+    g->cpu.eip = frame->ret;
+    return true;
+}
+
 bool win32_dispatch(Game *g, const Import *call)
 {
     const char *name = call->name;
@@ -91,18 +165,64 @@ bool win32_dispatch(Game *g, const Import *call)
     if (IS("CreateWindowExA")) {
         if (!g->window_count)
             fprintf(g->log, "CreateWindowExA %s %ux%u\n", guest_pointer(arg(g, 2)), arg(g, 6), arg(g, 7));
+        if (g->window_count >= sizeof g->windows / sizeof *g->windows || !g->window_proc) {
+            g->threads[g->current_thread].last_error = 1407;
+            return result(g, 0, 48);
+        }
+        g->windows[g->window_count] = (GuestWindow){.proc=g->window_proc, .owner=g->current_thread};
         return result(g, 0x200 + g->window_count++, 48);
     }
-    if (IS("ShowWindow") && a >= 0x200 && a - 0x200 < g->window_count)
+    if (IS("ShowWindow") && window(g, a))
         return result(g, 0, 8);
-    if ((IS("UpdateWindow") || IS("SetCapture")) && a >= 0x200 && a - 0x200 < g->window_count)
+    if ((IS("UpdateWindow") || IS("SetCapture")) && window(g, a))
         return result(g, IS("UpdateWindow"), 4);
+    if (IS("ExitProcess")) {
+        g->process_exited = true;
+        g->exit_code = a;
+        fprintf(g->log, "ExitProcess #%u code=%u\n", g->presents, a);
+        return true;
+    }
+    if (IS("PostMessageA") || IS("SendMessageA")) {
+        FreakOutMessage msg = {.hwnd=a, .message=arg(g, 1), .wparam=arg(g, 2),
+                               .lparam=arg(g, 3), .time=(uint32_t)(performance_counter(g)/1000)};
+        if (IS("SendMessageA"))
+            return invoke(g, msg, 16, false);
+        bool posted = window_post(g, msg);
+        if (!posted || msg.message == WM_DESTROY)
+            fprintf(g->log, "PostMessageA #%u hwnd=%x msg=%x posted=%u\n",
+                    g->presents, a, msg.message, (unsigned)posted);
+        return result(g, posted, 16);
+    }
+    if (IS("DestroyWindow"))
+        return invoke(g, (FreakOutMessage){.hwnd=a, .message=WM_DESTROY}, 4, true);
+    GuestThread *t = &g->threads[g->current_thread];
+    if (IS("PostQuitMessage")) {
+        // WM_QUIT is a pending thread condition, even if the FIFO is full.
+        t->quit_pending = true;
+        t->quit_code = a;
+        fprintf(g->log, "PostQuitMessage #%u thread=%u code=%u\n", g->presents, g->current_thread, a);
+        fflush(g->log);
+        return result(g, 0, 4);
+    }
     if (IS("PeekMessageA")) {
         FreakOutMessage message;
-        bool present = freakout_peek_message(&g->messages, arg(g, 1), arg(g, 2), arg(g, 3),
-                                            arg(g, 4) & 1, &message);
+        uint8_t *out = a ? game_bytes(g, a, sizeof message) : NULL;
+        if (!out) {
+            t->last_error = 87;
+            return result(g, 0, 20);
+        }
+        bool remove = arg(g, 4) & 1;
+        bool present = freakout_peek_message(&t->messages, arg(g, 1), arg(g, 2), arg(g, 3),
+                                             remove, &message);
+        if (!present && t->quit_pending) {
+            message = (FreakOutMessage){.message=FREAKOUT_WM_QUIT, .wparam=t->quit_code,
+                                       .time=(uint32_t)(performance_counter(g)/1000)};
+            present = true;
+            if (remove)
+                t->quit_pending = false;
+        }
         if (present)
-            memcpy(guest_pointer(a), &message, sizeof message);
+            memcpy(out, &message, sizeof message);
         else
             ++g->idle_polls;
         return result(g, present, 20);
@@ -110,20 +230,12 @@ bool win32_dispatch(Game *g, const Import *call)
     if (IS("TranslateMessage"))
         return result(g, 0, 4);
     if (IS("DispatchMessageA")) {
-        uint32_t hwnd = rd32(a);
-        if (!g->window_proc || hwnd < 0x200 || hwnd - 0x200 >= g->window_count)
-            return result(g, 0, 4);
-        if (g->window_depth == sizeof g->window_callbacks / sizeof *g->window_callbacks)
+        FreakOutMessage msg;
+        const void *source = a ? game_bytes(g, a, sizeof msg) : NULL;
+        if (!source)
             return false;
-        unsigned depth = g->window_depth++;
-        uint32_t stack = g->cpu.esp;
-        g->window_callbacks[depth].stack = stack;
-        g->window_callbacks[depth].ret = rd32(stack);
-        wr32(stack - 20, WINDOW_RETURN);
-        memcpy(guest_pointer(stack - 16), guest_pointer(a), 16);
-        g->cpu.esp = stack - 20;
-        g->cpu.eip = g->window_proc;
-        return true;
+        memcpy(&msg, source, sizeof msg);
+        return invoke(g, msg, 4, false);
     }
     if (IS("DefWindowProcA"))
         return result(g, 0, 16);

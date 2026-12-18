@@ -222,7 +222,7 @@ bool media_dispatch(Game *g, const Import *call)
             // The host explicitly skips unplayable intros and wakes the caller.
             FreakOutMessage done = {.hwnd = g->notify_window, .message = g->notify_message,
                                    .lparam = g->notify_arg, .time = g->idle_polls};
-            if (done.hwnd && done.message && !freakout_post_message(&g->messages, done))
+            if (done.hwnd && done.message && !window_post(g, done))
                 return false;
             g->video_unavailable = false;
             g->video_complete = true;

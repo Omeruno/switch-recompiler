@@ -536,12 +536,8 @@ bool game_step(Game *game)
         game->cpu = game->audio_callback_cpu;
         return true;
     }
-    if (address == WINDOW_RETURN && game->window_depth) {
-        unsigned depth = --game->window_depth;
-        game->cpu.esp = game->window_callbacks[depth].stack + 8;
-        game->cpu.eip = game->window_callbacks[depth].ret;
-        return true;
-    }
+    if (address == WINDOW_RETURN)
+        return window_return(game);
     if (address == INPUT_ENUM_RETURN)
         return input_enum_return(game);
     if (address >= API_BASE && !(address & 15) && (address - API_BASE) / 16 < game->import_count) {
@@ -560,6 +556,8 @@ bool game_step(Game *game)
                 trace_api(slot, elapsed);
 #endif
         }
+        if (game->process_exited)
+            return false;
         if (handled) {
             if (game->thread_count > 1 && previous == game->current_thread && ++game->import_slice >= 8192) {
                 ++game->clock;

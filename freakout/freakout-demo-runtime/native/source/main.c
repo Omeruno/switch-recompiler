@@ -166,6 +166,10 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
             break;
         }
     }
+    if (g->process_exited) {
+        g->stop = g->exit_code ? "guest exited with error" : "guest exited normally";
+        return !g->exit_code;
+    }
     bool accepted = !g->stop && g->presented_draws && g->winmain && g->pixels;
     fprintf(log, "%u presents, %u imports, %llu bytes read, %u archive reads, %u texture uploads, %u draws, status: %s\n",
             g->presents, g->calls, (unsigned long long)g->file_bytes,
@@ -179,8 +183,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.32 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.32.log"
+#define BUILD_NAME "FreakOut Steam 0.1.33 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.33.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

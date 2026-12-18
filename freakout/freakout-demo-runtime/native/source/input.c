@@ -352,7 +352,7 @@ void game_keys(Game *g, const uint8_t keys[256])
             .hwnd = 0x200, .message = pressed ? 0x100 : 0x101,
             .wparam = vk, .lparam = flags, .time = g->idle_polls,
         };
-        if (freakout_post_message(&g->messages, message))
+        if (window_post(g, message))
             g->virtual_keys[vk] = keys[scan];
     }
     memcpy(g->keys, keys, sizeof g->keys);

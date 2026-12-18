@@ -46,6 +46,8 @@ typedef struct {
     Surface mip[MAX_MIPS];
 } Texture;
 
+typedef struct { uint32_t proc, owner; bool destroying; } GuestWindow;
+typedef struct { uint32_t stack, ret, pop, proc, hwnd, stage; } WindowCall;
 typedef struct {
     CPU cpu;
     uint32_t seh, crt, last_error, stack_base, error_message;
@@ -54,6 +56,11 @@ typedef struct {
     bool wait_all;
     uint64_t deadline;
     bool sleeping, suspended, exited, open;
+    FreakOutMessageQueue messages;
+    WindowCall callbacks[8];
+    unsigned depth;
+    bool quit_pending;
+    uint32_t quit_code;
 } GuestThread;
 
 typedef struct {
@@ -159,9 +166,10 @@ typedef struct {
     uint32_t video_objects[5], video_refs[5], notify_window, notify_message, notify_arg, notify_flags;
     bool video_unavailable, video_complete, video_visible, video_foreground;
     double video_position_value;
-    FreakOutMessageQueue messages;
-    struct { uint32_t stack, ret; } window_callbacks[8];
-    unsigned window_depth, idle_polls;
+    GuestWindow windows[32];
+    unsigned idle_polls;
+    bool process_exited;
+    uint32_t exit_code;
     struct { uint32_t address, depth; unsigned owner; } locks[MAX_LOCKS];
     uint8_t lock_cache[LOCK_CACHE_SIZE];
     struct { uint32_t count, max; } semaphores[MAX_SEMAPHORES];
@@ -268,6 +276,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib);
 void render_close(Game *g);
 void skin_observe(Game *g);
 bool skin_constants(Game *g, void *constants, uint32_t vertex_shader);
+bool window_return(Game *g);
+bool window_post(Game *g, FreakOutMessage msg);
 bool win32_dispatch(Game *game, const Import *call);
 bool d3d_dispatch(Game *game, const Import *call);
 bool program_dispatch(Game *g, const Import *call);
