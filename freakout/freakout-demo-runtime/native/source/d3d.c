@@ -1,5 +1,6 @@
 #include "combiner.h"
 #include "game.h"
+#include "buffer_index.h"
 #include "gpu.h"
 #include <stdlib.h>
 #include <string.h>
@@ -496,28 +497,6 @@ static bool create_texture(Game *g, uint32_t width, uint32_t height)
     return result(g, texture ? S_OK : 0x8007000eu, 36);
 }
 
-static unsigned buffer_cache_slot(uint32_t handle)
-{
-    return ((handle >> 4) ^ (handle >> 14)) & (BUFFER_CACHE_SIZE - 1);
-}
-
-static Buffer *find_buffer(Game *g, uint32_t handle)
-{
-    if (!handle)
-        return NULL;
-    unsigned slot = buffer_cache_slot(handle);
-    Buffer *cached = &g->buffers[g->buffer_cache[slot]];
-    if (cached->handle == handle)
-        return cached;
-    for (unsigned i = 0; i < MAX_BUFFERS; ++i) {
-        if (g->buffers[i].handle == handle) {
-            g->buffer_cache[slot] = i;
-            return &g->buffers[i];
-        }
-    }
-    return NULL;
-}
-
 static uint32_t drop_buffer(Game *g, Buffer *buffer)
 {
     uint32_t refs = --buffer->refs;
@@ -525,7 +504,7 @@ static uint32_t drop_buffer(Game *g, Buffer *buffer)
         release(g, buffer->data);
         resource_retired(g, buffer->trace_id, buffer->handle, buffer->kind);
         release(g, buffer->handle);
-        *buffer = (Buffer){0};
+        unindex_buffer(g, buffer);
     }
     return refs;
 }
@@ -552,10 +531,8 @@ static bool create_buffer(Game *g, bool vertex)
     uint32_t bytes = arg(g, 1), output = arg(g, 5);
     if (!bytes || !output)
         return result(g, INVALID_CALL, 28);
-    for (unsigned i = 0; i < MAX_BUFFERS; ++i) {
-        Buffer *b = &g->buffers[i];
-        if (b->handle)
-            continue;
+    unsigned i = buffer_vacancy(g);
+    if (i < MAX_BUFFERS) {
         uint32_t data = resource_allocate(g, bytes);
         if (!data)
             return result(g, 0x8007000eu, 28);
@@ -564,10 +541,10 @@ static bool create_buffer(Game *g, bool vertex)
             release(g, data);
             return result(g, 0x8007000eu, 28);
         }
-        *b = (Buffer){.trace_id = ++g->next_resource, .handle = handle, .refs = 1, .bytes = bytes, .data = data,
+        Buffer value = {.trace_id = ++g->next_resource, .handle = handle, .refs = 1, .bytes = bytes, .data = data,
                       .usage = arg(g, 2), .format = arg(g, 3), .pool = arg(g, 4), .kind = vertex ? 6 : 7,
                       .revision = ++g->buffer_revision};
-        g->buffer_cache[buffer_cache_slot(handle)] = i;
+        index_buffer(g, i, value);
         wr32(output, handle);
         return result(g, S_OK, 28);
     }

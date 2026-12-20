@@ -173,7 +173,7 @@ typedef struct {
     unsigned frame, poses, draws, mode;
     float world[3], dots[3], delta, scaled, wall;
     float basis[3][3], turn[3];
-    bool neutral, valid, flip;
+    bool neutral, valid, flip, neutral_start;
 } Snapshot;
 // Axis-angle in the previous local basis, degrees. Ignore scale/shear,
 // reflections, gaps and changes of mesh. The observed root is a render
@@ -224,12 +224,30 @@ static bool reversal(const Snapshot *p, const Snapshot *s)
     return a >= 100.f && b >= 100.f && dot3(p->turn, s->turn) < -.8f * sqrtf(a*b);
 }
 
+// A reversal is defined by two relative rotations (three poses).
+// Classify both application time deltas, independently of render duration.
+static unsigned step_pair(const Snapshot *p, const Snapshot *s)
+{
+    if (!p->valid || !s->valid || !isfinite(p->scaled) || !isfinite(s->scaled) ||
+        p->scaled <= 0.f || s->scaled <= 0.f)
+        return 4;
+    return (p->scaled > 50.f ? 2u : 0u) | (s->scaled > 50.f ? 1u : 0u);
+}
+
 static void turns(Game *g, const Snapshot *prev, Snapshot *s)
 {
     static unsigned valid, missing, flips, neutral, spikes, short_steps, short_flips;
     static float peak;
+    static unsigned samples[4], reversed[4], neutral_reversed[4];
     s->valid = rotation(prev, s);
     s->flip = reversal(prev, s);
+    unsigned bin = step_pair(prev, s);
+    if (bin < 4) {
+        ++samples[bin];
+        reversed[bin] += s->flip;
+        neutral_reversed[bin] += s->flip && s->neutral && prev->neutral && prev->neutral_start;
+    }
+    s->neutral_start = prev->neutral;
     if (s->valid) {
         ++valid;
         float angle = sqrtf(dot3(s->turn, s->turn));
@@ -251,6 +269,15 @@ static void turns(Game *g, const Snapshot *prev, Snapshot *s)
         fprintf(g->log, "Turns #%u pairs=%u excluded=%u over15=%u peakDeg=%.2f reversals=%u "
                 "neutral=%u scaledLE50=%u shortReversals=%u\n",
                 s->frame, valid, missing, spikes, peak, flips, neutral, short_steps, short_flips);
+    if (valid) {
+        fprintf(g->log, "StepPairs #%u prev/current samples:reversals:neutral", s->frame);
+        for (unsigned i = 0; i < 4; ++i) {
+            fprintf(g->log, " %c%c=%u:%u:%u", i & 2 ? 'L' : 'S', i & 1 ? 'L' : 'S',
+                    samples[i], reversed[i], neutral_reversed[i]);
+            samples[i] = reversed[i] = neutral_reversed[i] = 0;
+        }
+        fputc('\n', g->log);
+    }
     valid = missing = flips = neutral = spikes = short_steps = short_flips = 0;
     peak = 0;
 }

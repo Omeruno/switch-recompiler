@@ -19,7 +19,7 @@ int main(void)
     fo_guest_low = g->low = calloc(1, 4096);
     assert(g->low);
     Buffer *b = g->buffers;
-    *b = (Buffer){.handle=0x300, .data=0x400, .refs=1, .kind=6, .bytes=128};
+    index_buffer(g, 0, (Buffer){.handle=0x300, .data=0x400, .refs=1, .kind=6, .bytes=128});
     assert(call(g,"Lock",4,0,512,LOCK_READONLY)==S_OK);
     assert(b->lock_size==124 && rd32(512)==0x404);
     assert(call(g,"Lock",0,1,512,0)==INVALID_CALL);

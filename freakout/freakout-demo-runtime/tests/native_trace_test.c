@@ -16,6 +16,11 @@ int main(void)
     c.valid = rotation(&b, &c);
     assert(b.valid && c.valid && fabsf(b.turn[0]-20.0535f)<.001f);
     assert(reversal(&b,&c) && !reversal(&b,&b));
+    b.scaled=50; c.scaled=34; assert(step_pair(&b,&c)==0);
+    c.scaled=70; assert(step_pair(&b,&c)==1);
+    b.scaled=80; assert(step_pair(&b,&c)==3);
+    c.scaled=40; assert(step_pair(&b,&c)==2);
+    c.scaled=NAN; assert(step_pair(&b,&c)==4);
     c.frame++;
     assert(!rotation(&b,&c));
     c.frame--; c.mesh.skin++;

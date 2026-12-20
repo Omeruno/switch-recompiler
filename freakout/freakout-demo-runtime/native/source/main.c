@@ -55,7 +55,7 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
     fo_trace_active = 0;
     budget_begin(g);
     fprintf(log, "Profile: %s, guest resolution from %s\n",
-            g->skip_call_trace ? "control" : "CALL/RET each 120th Present",
+            g->skip_call_trace ? "light (no per-import timing)" : "CALL/RET each 120th Present",
             g->prefer_720p ? "720p override" : "config.cfg");
 #endif
     while (!limit || g->presents < limit) {
@@ -120,7 +120,7 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
                         g->presents, g->sampled_guest_ns / 1e6, g->sampled_import_ns / 1e6);
                 g->sampled_guest_ns = g->sampled_import_ns = 0;
             }
-            g->sample_cpu = g->presents % 120 >= 118;
+            g->sample_cpu = !g->skip_call_trace && g->presents % 120 >= 118;
 #endif
             if (frame == 29) {
                 qsort(frame_ns, 30, sizeof frame_ns[0], compare_frame_times);
@@ -183,8 +183,8 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define ASSET_PATH "sdmc:/switch/FreakOutNative/FreakOut Extreme Freeride"
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
-#define BUILD_NAME "FreakOut Steam 0.1.33 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.33.log"
+#define BUILD_NAME "FreakOut Steam 0.1.34 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.34.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"
@@ -331,7 +331,7 @@ int main(void)
         game->gpu_vertex_programs = !(launch_buttons & HidNpadButton_ZL);
         game->realtime_guest_clock = !(launch_buttons & HidNpadButton_ZR);
         game->prefer_720p = false;
-        game->skip_call_trace = (launch_buttons & HidNpadButton_Y) != 0;
+        game->skip_call_trace = (launch_buttons & HidNpadButton_Y) == 0;
 #else
         game->gpu_vertex_programs = !FO_STEAM_EDITION || (launch_buttons & HidNpadButton_ZL);
 #endif

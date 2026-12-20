@@ -671,7 +671,7 @@ bool gpu_present(Game *game)
         gpu->frame_pending[gpu->arena] = false;
         dkCmdBufClear(gpu->commands);
         reclaim(gpu, gpu->arena);
-        if (gpu->submitted[gpu->arena] == 1 || game->sample_cpu)
+        if (gpu->submitted[gpu->arena] == 1 || game->sample_cpu || !(game->presents % 120))
             fprintf(game->log, "GPU completed #%u fence=%u arena=%u pendingRelease=%u reclaimed=%u "
                     "owned=%llu peak=%llu extraCommandPages=%u\n", game->presents,
                     gpu->submitted[gpu->arena], gpu->arena, gpu->retired, gpu->reclaimed,
