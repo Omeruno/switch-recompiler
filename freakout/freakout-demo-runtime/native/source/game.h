@@ -14,7 +14,7 @@ enum {
     STACK = 0xbe0000, BSS = 0xa00000, COMMAND = BSS + 0x100, ARGV = BSS + 0x180,
     CRT_IOB = BSS + 0x900, CRT_FILE_SIZE = 32,
     HEAP_START = 0x01000000, RESOURCE_HEAP_START = 0x07000000, MAX_IMPORTS = 4096, MAX_SPANS = 131072,
-    MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, LOCK_CACHE_SIZE = 64, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, MAX_MIPS = 13,
+    MAX_FILES = 64, MAX_SEARCHES = 8, MAX_LOCKS = 96, LOCK_CACHE_SIZE = 64, MAX_SEMAPHORES = 16, MAX_CTORS = 12, MAX_TEXTURES = 512, TEXTURE_BUCKETS = 2048, MAX_MIPS = 13,
     MAX_THREADS = 8, MAX_EVENTS = 32, MAX_BUFFERS = 8192, BUFFER_CACHE_SIZE = 4096, MAX_WAIT = 64, MAX_PROGRAMS = 256, PROGRAM_CACHE_SIZE = 512, MAX_SURFACES = 32,
 };
 
@@ -180,6 +180,7 @@ typedef struct {
     Surface back, depth;
     struct { uint32_t handle; Surface image; } surfaces[MAX_SURFACES];
     Texture textures[MAX_TEXTURES];
+    uint16_t texture_heads[TEXTURE_BUCKETS], texture_links[MAX_TEXTURES * (MAX_MIPS + 1)];
     Buffer buffers[MAX_BUFFERS];
     uint16_t buffer_cache[BUFFER_CACHE_SIZE], free_buffer, buffer_top;
     uint64_t buffer_revision;

@@ -1,4 +1,5 @@
 #include "game.h"
+#include "texture_index.h"
 #include "trace.h"
 #include "combiner.h"
 #include "shader.h"
@@ -407,18 +408,15 @@ static bool ensure_decoded_texture(Game *g, Surface *surface)
 
 static Surface *texture_at(Game *g, unsigned slot)
 {
-    uint32_t handle = g->texture_slots[slot];
-    for (unsigned i = 0; handle && i < MAX_TEXTURES; ++i) {
-        if (g->textures[i].handle == handle) {
-            Surface *surface = &g->textures[i].mip[0];
+    Texture *texture = find_texture(g, g->texture_slots[slot]);
+    if (!texture)
+        return NULL;
+    Surface *surface = &texture->mip[0];
 #ifdef __SWITCH__
-            if (g->gpu && gpu_uses_compressed_texture(surface))
-                return surface->data ? surface : NULL;
+    if (g->gpu && gpu_uses_compressed_texture(surface))
+        return surface->data ? surface : NULL;
 #endif
-            return ensure_decoded_texture(g, surface) ? surface : NULL;
-        }
-    }
-    return NULL;
+    return ensure_decoded_texture(g, surface) ? surface : NULL;
 }
 
 #ifdef __SWITCH__

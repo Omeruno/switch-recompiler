@@ -1,6 +1,7 @@
 #include "combiner.h"
 #include "game.h"
 #include "buffer_index.h"
+#include "texture_index.h"
 #include "gpu.h"
 #include <stdlib.h>
 #include <string.h>
@@ -135,14 +136,6 @@ static bool root(Game *g, const char *name)
     return false;
 }
 
-static Texture *find_texture(Game *g, uint32_t handle)
-{
-    for (unsigned i = 0; handle && i < MAX_TEXTURES; ++i)
-        if (g->textures[i].handle == handle)
-            return &g->textures[i];
-    return NULL;
-}
-
 Surface *d3d_surface_lookup(Game *g, uint32_t handle, Texture **owner)
 {
     if (!handle)
@@ -154,16 +147,7 @@ Surface *d3d_surface_lookup(Game *g, uint32_t handle, Texture **owner)
     for (unsigned i = 0; i < MAX_SURFACES; ++i)
         if (g->surfaces[i].handle == handle)
             return &g->surfaces[i].image;
-    for (unsigned i = 0; i < MAX_TEXTURES; ++i) {
-        Texture *t = &g->textures[i];
-        for (unsigned mip = 0; t->handle && mip < t->levels; ++mip)
-            if (t->surfaces[mip] == handle) {
-                if (owner)
-                    *owner = t;
-                return &t->mip[mip];
-            }
-    }
-    return NULL;
+    return find_mip(g, handle, owner);
 }
 
 uint32_t d3d_texture_release(Game *g, Texture *t)
@@ -179,9 +163,13 @@ uint32_t d3d_texture_release(Game *g, Texture *t)
             free(t->mip[level].depth_samples);
             free(t->mip[level].stencil_samples);
             release(g, t->mip[level].data);
-            release(g, t->surfaces[level]);
+            if (t->surfaces[level]) {
+                unindex_texture_part(g, t, level + 1, t->surfaces[level]);
+                release(g, t->surfaces[level]);
+            }
         }
         resource_retired(g, t->trace_id, t->handle, 1);
+        unindex_texture_part(g, t, 0, t->handle);
         release(g, t->handle);
         *t = (Texture){0};
     }
@@ -434,10 +422,12 @@ static bool texture(Game *g, const char *name)
     Surface *s = &t->mip[level];
     if (IS("GetSurfaceLevel")) {
         uint32_t *handle = &t->surfaces[level];
-        if (!*handle)
+        if (!*handle) {
             *handle = make_interface(g, &d3d_surface);
-        if (!*handle)
-            return false;
+            if (!*handle)
+                return false;
+            index_texture_part(g, t, level + 1, *handle);
+        }
         wr32(arg(g, 2), *handle);
         s->refs++;
         t->refs++;
@@ -476,6 +466,7 @@ Texture *d3d_texture_create(Game *g, uint32_t width, uint32_t height, uint32_t l
                 height >>= 1;
         }
         t->mip[0].mip_count = levels;
+        index_texture_part(g, t, 0, t->handle);
         return t;
     }
     return NULL;
@@ -658,12 +649,14 @@ static bool device(Game *g, const char *name)
         Texture *next = find_texture(g, b);
         if (b && !next)
             return result(g, INVALID_CALL, 12);
+        if (g->texture_slots[a] == b)
+            return result(g, S_OK, 12);
         Texture *previous = find_texture(g, g->texture_slots[a]);
         if (next)
             ++next->refs;
         if (previous)
             d3d_texture_release(g, previous);
-        g->state_changes += g->texture_slots[a] != b;
+        ++g->state_changes;
         g->texture_slots[a] = b;
         return result(g, S_OK, 12);
     }
