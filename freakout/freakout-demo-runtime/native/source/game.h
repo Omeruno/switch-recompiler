@@ -110,6 +110,13 @@ typedef struct {
     struct {
         unsigned reads, down, up, held, vb, ib, readonly, discard, nooverwrite, rejects;
         uint64_t written;
+        unsigned direct_calls, sampler_sets, bias_sets, bias_changes, level_sets, level_changes;
+        unsigned shader_binds, shader_reuses, state_binds, state_reuses, target_binds;
+        unsigned scissor_empty, no_triangles, bad_xyz, bad_rhw, bad_uv, bad_transform[3];
+        unsigned first_bad_frame, first_bad_pc, first_bad_matrix, first_bad_lane, first_bad_word;
+        unsigned back_clears, white_clears, after_clear, drawn_after_clear;
+        unsigned skin_stride, skin_no_hook, skin_shader, skin_no_renderer, skin_invalid[3], skin_ok;
+        unsigned mip_copies, alpha_factors, geometry_hits, geometry_misses;
     } stats;
     bool sample_cpu, skip_call_trace;
 #ifdef FO_STEAM_GPU_TEST
@@ -131,7 +138,7 @@ typedef struct {
     uint64_t file_bytes;
     bool winmain;
     Import imports[MAX_IMPORTS];
-    uint8_t import_handlers[MAX_IMPORTS];
+    uint8_t import_handlers[MAX_IMPORTS], device_ops[MAX_IMPORTS];
     size_t import_count;
     struct { const Methods *methods; uint32_t address; } vtables[32];
     size_t vtable_count;
@@ -282,6 +289,8 @@ bool window_return(Game *g);
 bool window_post(Game *g, FreakOutMessage msg);
 bool win32_dispatch(Game *game, const Import *call);
 bool d3d_dispatch(Game *game, const Import *call);
+uint8_t device_operation(const char *name);
+bool device_direct(Game *g, uint8_t op);
 bool program_dispatch(Game *g, const Import *call);
 const void *program_data(Game *g, uint32_t handle, size_t *bytes);
 const struct Shader *program_shader(Game *g, uint32_t handle, bool vertex);

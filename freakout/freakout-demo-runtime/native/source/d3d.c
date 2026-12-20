@@ -593,6 +593,147 @@ static bool buffer(Game *g, const char *name)
     return false;
 }
 
+// Only methods resolved on IDirect3DDevice9 take this path.
+enum {
+    OP_NONE,
+    OP_SetRenderState,
+    OP_SetTextureStageState,
+    OP_SetSamplerState,
+    OP_SetTexture,
+    OP_SetTransform,
+    OP_SetFVF,
+    OP_SetStreamSource,
+    OP_SetIndices,
+    OP_DrawIndexedPrimitive,
+    OP_DrawPrimitive,
+    OP_TestCooperativeLevel,
+};
+
+uint8_t device_operation(const char *name)
+{
+    if (IS("SetRenderState")) return OP_SetRenderState;
+    if (IS("SetTextureStageState")) return OP_SetTextureStageState;
+    if (IS("SetSamplerState")) return OP_SetSamplerState;
+    if (IS("SetTexture")) return OP_SetTexture;
+    if (IS("SetTransform")) return OP_SetTransform;
+    if (IS("SetFVF")) return OP_SetFVF;
+    if (IS("SetStreamSource")) return OP_SetStreamSource;
+    if (IS("SetIndices")) return OP_SetIndices;
+    if (IS("DrawIndexedPrimitive")) return OP_DrawIndexedPrimitive;
+    if (IS("DrawPrimitive")) return OP_DrawPrimitive;
+    if (IS("TestCooperativeLevel")) return OP_TestCooperativeLevel;
+    return OP_NONE;
+}
+
+bool device_direct(Game *g, uint8_t op)
+{
+    if (!g->device || arg(g, 0) != g->device)
+        return false;
+    if (op == OP_TestCooperativeLevel)
+        return result(g, S_OK, 4);
+    uint32_t a = arg(g, 1), b = arg(g, 2);
+    if ((op == OP_SetRenderState) && a < 256) {
+        if (((a >= D3D_STENCIL_FAIL && a <= D3D_STENCIL_FUNC) ||
+             (a >= D3D_CCW_STENCIL_FAIL && a <= D3D_CCW_STENCIL_FUNC)) && (b < 1 || b > 8))
+            return result(g, INVALID_CALL, 12);
+        g->state_changes += g->raster[a] != b;
+        g->raster[a] = b;
+        return result(g, S_OK, 12);
+    }
+    if ((op == OP_SetSamplerState) && a < 16 && b < 16) {
+        uint32_t value = arg(g, 3);
+        bool changed = g->samplers[a][b] != value;
+        ++g->stats.sampler_sets;
+        if (b == 8) { // D3DSAMP_MIPMAPLODBIAS, preserve the raw float bits
+            ++g->stats.bias_sets;
+            g->stats.bias_changes += changed;
+        } else if (b == 9) {
+            ++g->stats.level_sets;
+            g->stats.level_changes += changed;
+        }
+        g->state_changes += changed;
+        g->samplers[a][b] = value;
+        return result(g, S_OK, 16);
+    }
+    if ((op == OP_SetTextureStageState) && a < 8 && b < 64) {
+        uint32_t value = arg(g, 3);
+        g->state_changes += g->stages[a][b] != value;
+        g->stages[a][b] = value;
+        return result(g, S_OK, 16);
+    }
+    if ((op == OP_SetTransform) && a < 257) {
+        memcpy(g->transforms[a], guest_pointer(b), 64);
+#ifdef FO_STEAM_GPU_TEST
+        if (a == 256 || a == 2 || a == 3) {
+            for (unsigned k = 0; k < 16; ++k) {
+                uint32_t bits = g->transforms[a][k];
+                if ((bits & 0x7f800000u) != 0x7f800000u)
+                    continue;
+                ++g->stats.bad_transform[a == 256 ? 0 : a - 1];
+                if (!g->stats.first_bad_frame) {
+                    g->stats.first_bad_frame = g->presents + 1;
+                    g->stats.first_bad_pc = rd32(g->cpu.esp);
+                    g->stats.first_bad_matrix = a;
+                    g->stats.first_bad_lane = k;
+                    g->stats.first_bad_word = bits;
+                }
+                break;
+            }
+        }
+#endif
+        return result(g, S_OK, 12);
+    }
+    if ((op == OP_SetTexture) && a < 16) {
+        Texture *next = find_texture(g, b);
+        if (b && !next)
+            return result(g, INVALID_CALL, 12);
+        if (g->texture_slots[a] == b)
+            return result(g, S_OK, 12);
+        Texture *previous = find_texture(g, g->texture_slots[a]);
+        if (next)
+            ++next->refs;
+        if (previous)
+            d3d_texture_release(g, previous);
+        ++g->state_changes;
+        g->texture_slots[a] = b;
+        return result(g, S_OK, 12);
+    }
+    if ((op == OP_SetStreamSource) && a == 0 && bind_buffer(g, &g->stream, b, 6)) {
+        g->stream_offset = arg(g, 3);
+        g->stride = arg(g, 4);
+        return result(g, S_OK, 20);
+    }
+    if ((op == OP_SetFVF)) {
+        program_clear_declaration(g);
+        g->fvf = a;
+        return result(g, S_OK, 8);
+    }
+    if ((op == OP_SetIndices) && bind_buffer(g, &g->indices, a, 7)) {
+        return result(g, S_OK, 8);
+    }
+    if (((op == OP_DrawIndexedPrimitive) || (op == OP_DrawPrimitive)) && g->scene) {
+        bool indexed = (op == OP_DrawIndexedPrimitive);
+        Buffer *vb = find_buffer(g, g->stream), *ib = indexed ? find_buffer(g, g->indices) : NULL;
+        uint64_t start = native_now_ns();
+        bool rendered = vb && (!indexed || ib) && render_geometry(g, vb, ib);
+        g->render_ns += native_now_ns() - start;
+        if (!rendered) {
+            fprintf(g->log, "DX9 draw rejected: type=%u vertices=%u triangles=%u FVF=%x stride=%u "
+                    "texture=%08x vertexShader=%08x pixelShader=%08x depth=%u/%u blend=%u/%u/%u "
+                    "colorMask=%x stencil=%u\n",
+                    a, indexed ? arg(g, 4) : 0, arg(g, indexed ? 6 : 3), g->fvf, g->stride,
+                    g->texture_slots[0], g->vertex_shader, g->pixel_shader,
+                    g->raster[7], g->raster[23], g->raster[27], g->raster[19], g->raster[20],
+                    g->raster[D3D_COLOR_WRITE_ENABLE], g->raster[D3D_STENCIL_ENABLE]);
+            return false;
+        }
+        ++g->draws;
+        ++g->frame_draws;
+        return result(g, S_OK, indexed ? 28 : 16);
+    }
+    return false;
+}
+
 static bool device(Game *g, const char *name)
 {
     if (arg(g, 0) != g->device || !g->device)
@@ -602,8 +743,9 @@ static bool device(Game *g, const char *name)
         return result(g, ++g->device_refs, 4);
     if (IS("Release") && g->device_refs)
         return result(g, --g->device_refs, 4);
-    if (IS("TestCooperativeLevel"))
-        return result(g, S_OK, 4);
+    uint8_t op = device_operation(name);
+    if (op)
+        return device_direct(g, op);
     if (IS("GetDeviceCaps")) {
         caps(a, 0, 1);
         return result(g, S_OK, 8);
@@ -645,78 +787,8 @@ static bool device(Game *g, const char *name)
             g->lights[slot].enabled = b != 0;
         return result(g, S_OK, 12);
     }
-    if (IS("SetTexture") && a < 16) {
-        Texture *next = find_texture(g, b);
-        if (b && !next)
-            return result(g, INVALID_CALL, 12);
-        if (g->texture_slots[a] == b)
-            return result(g, S_OK, 12);
-        Texture *previous = find_texture(g, g->texture_slots[a]);
-        if (next)
-            ++next->refs;
-        if (previous)
-            d3d_texture_release(g, previous);
-        ++g->state_changes;
-        g->texture_slots[a] = b;
-        return result(g, S_OK, 12);
-    }
-    if (IS("SetStreamSource") && a == 0 && bind_buffer(g, &g->stream, b, 6)) {
-        g->stream_offset = arg(g, 3);
-        g->stride = arg(g, 4);
-        return result(g, S_OK, 20);
-    }
-    if (IS("SetFVF")) {
-        program_clear_declaration(g);
-        g->fvf = a;
-        return result(g, S_OK, 8);
-    }
-    if (IS("SetIndices") && bind_buffer(g, &g->indices, a, 7)) {
-        return result(g, S_OK, 8);
-    }
-    if ((IS("DrawIndexedPrimitive") || IS("DrawPrimitive")) && g->scene) {
-        bool indexed = IS("DrawIndexedPrimitive");
-        Buffer *vb = find_buffer(g, g->stream), *ib = indexed ? find_buffer(g, g->indices) : NULL;
-        uint64_t start = native_now_ns();
-        bool rendered = vb && (!indexed || ib) && render_geometry(g, vb, ib);
-        g->render_ns += native_now_ns() - start;
-        if (!rendered) {
-            fprintf(g->log, "DX9 draw rejected: type=%u vertices=%u triangles=%u FVF=%x stride=%u "
-                    "texture=%08x vertexShader=%08x pixelShader=%08x depth=%u/%u blend=%u/%u/%u "
-                    "colorMask=%x stencil=%u\n",
-                    a, indexed ? arg(g, 4) : 0, arg(g, indexed ? 6 : 3), g->fvf, g->stride,
-                    g->texture_slots[0], g->vertex_shader, g->pixel_shader,
-                    g->raster[7], g->raster[23], g->raster[27], g->raster[19], g->raster[20],
-                    g->raster[D3D_COLOR_WRITE_ENABLE], g->raster[D3D_STENCIL_ENABLE]);
-            return false;
-        }
-        ++g->draws;
-        ++g->frame_draws;
-        return result(g, S_OK, indexed ? 28 : 16);
-    }
     if (IS("CreateTexture"))
         return create_texture(g, a, b);
-    if (IS("SetRenderState") && a < 256) {
-        if (((a >= D3D_STENCIL_FAIL && a <= D3D_STENCIL_FUNC) ||
-             (a >= D3D_CCW_STENCIL_FAIL && a <= D3D_CCW_STENCIL_FUNC)) && (b < 1 || b > 8))
-            return result(g, INVALID_CALL, 12);
-        g->state_changes += g->raster[a] != b;
-        g->raster[a] = b;
-        return result(g, S_OK, 12);
-    }
-    if (IS("SetSamplerState") && a < 16 && b < 16) {
-        g->state_changes += g->samplers[a][b] != arg(g, 3);
-        g->samplers[a][b] = arg(g, 3);
-        return result(g, S_OK, 16);
-    }
-    if (IS("SetTextureStageState") && a < 8 && b < 64) {
-        g->state_changes += g->stages[a][b] != arg(g, 3);
-        g->stages[a][b] = arg(g, 3);
-        return result(g, S_OK, 16);
-    }
-    if (IS("SetTransform") && a < 257) {
-        memcpy(g->transforms[a], guest_pointer(b), 64);
-        return result(g, S_OK, 12);
-    }
     if (IS("SetViewport")) {
         memcpy(g->viewport, guest_pointer(a), sizeof g->viewport);
         return result(g, S_OK, 8);

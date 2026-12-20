@@ -184,10 +184,10 @@ static bool run(Game *g, const char *assets, FILE *log, unsigned limit,
 #define LOG_DIR "sdmc:/switch/FreakOutSteam"
 #ifdef FO_STEAM_GPU_TEST
 #ifndef FO_X87_FIELDS
-#error "Regenerate Steam blocks for 0.1.35 with native/generate.py (x87 control words)"
+#error "Regenerate Steam blocks for 0.1.36 with native/generate.py (x87 control words)"
 #endif
-#define BUILD_NAME "FreakOut Steam 0.1.35 GPU test"
-#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.35.log"
+#define BUILD_NAME "FreakOut Steam 0.1.36 GPU test"
+#define LOG_PATH LOG_DIR "/diagnostic-gpu-0.1.36.log"
 #else
 #define BUILD_NAME "FreakOut Steam 0.1.13 diagnostic"
 #define LOG_PATH LOG_DIR "/diagnostic-0.1.13.log"

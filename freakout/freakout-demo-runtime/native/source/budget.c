@@ -143,6 +143,27 @@ void budget_end_frame(Game *g, uint64_t wall, uint64_t audio, uint64_t present, 
             g->stats.reads, g->stats.down, g->stats.up, g->stats.held, g->stats.vb, g->stats.ib,
             g->stats.readonly, g->stats.discard, g->stats.nooverwrite, g->stats.rejects,
             (unsigned long long)g->stats.written);
+    fprintf(g->log, "Bindings #%u direct=%u shaderBind/reuse=%u/%u stateBind/reuse=%u/%u "
+            "targetBinds=%u geometryHit/miss=%u/%u samplerSets=%u biasSet/change=%u/%u "
+            "maxMipSet/change=%u/%u mipCopies=%u x8DstAlpha=%u\n",
+            g->presents, g->stats.direct_calls, g->stats.shader_binds, g->stats.shader_reuses,
+            g->stats.state_binds, g->stats.state_reuses, g->stats.target_binds,
+            g->stats.geometry_hits, g->stats.geometry_misses, g->stats.sampler_sets,
+            g->stats.bias_sets, g->stats.bias_changes, g->stats.level_sets, g->stats.level_changes,
+            g->stats.mip_copies, g->stats.alpha_factors);
+    fprintf(g->log, "Scene #%u clear/white=%u/%u afterLastClear=%u emptyScissor=%u emptyDraw=%u "
+            "badPosition/rhw/uv=%u/%u/%u badWorld/view/proj=%u/%u/%u "
+            "stride72=%u noHook=%u otherShader=%u noRenderer=%u invalidSkinWVP=%u/%u/%u skinOK=%u\n",
+            g->presents, g->stats.back_clears, g->stats.white_clears, g->stats.drawn_after_clear,
+            g->stats.scissor_empty, g->stats.no_triangles, g->stats.bad_xyz, g->stats.bad_rhw,
+            g->stats.bad_uv, g->stats.bad_transform[0], g->stats.bad_transform[1],
+            g->stats.bad_transform[2], g->stats.skin_stride, g->stats.skin_no_hook,
+            g->stats.skin_shader, g->stats.skin_no_renderer, g->stats.skin_invalid[0],
+            g->stats.skin_invalid[1], g->stats.skin_invalid[2], g->stats.skin_ok);
+    if (g->stats.first_bad_frame)
+        fprintf(g->log, "InvalidTransform #%u caller=%08x state=%u lane=%u word=%08x\n",
+                g->stats.first_bad_frame, g->stats.first_bad_pc, g->stats.first_bad_matrix,
+                g->stats.first_bad_lane, g->stats.first_bad_word);
     memory_sample(g);
     window.calls = g->calls;
     window.file_bytes = g->file_bytes;

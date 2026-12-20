@@ -303,8 +303,11 @@ uint32_t make_interface(Game *game, const Methods *methods)
         return 0;
     }
     wr32(object, table);
-    for (size_t i = 0; i < methods->count; ++i)
+    for (size_t i = 0; i < methods->count; ++i) {
+        if (methods == &d3d_device && methods->names[i])
+            game->device_ops[game->import_count] = device_operation(methods->names[i]);
         wr32(table + 4 * i, add_import(game, methods->dll, methods->names[i]));
+    }
     game->vtables[game->vtable_count].methods = methods;
     game->vtables[game->vtable_count++].address = table;
     return object;
@@ -473,6 +476,12 @@ static bool skin_hook(uint32_t address)
 
 static bool dispatch_import(Game *game, unsigned slot)
 {
+    // A device vtable is immutable for the life of this guest. Keep the
+    // normal import accounting, scheduler and tracing in game_step.
+    if (game->device_ops[slot]) {
+        ++game->stats.direct_calls;
+        return device_direct(game, game->device_ops[slot]);
+    }
     const Import *call = &game->imports[slot];
     static bool (*const handlers[])(Game *, const Import *) = {
         d3d_dispatch, input_dispatch, thread_dispatch, win32_dispatch,

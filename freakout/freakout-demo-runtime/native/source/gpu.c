@@ -1,6 +1,7 @@
 #include "gpu.h"
 #ifdef __SWITCH__
 #include <deko3d.h>
+#include "command_state.h"
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
@@ -57,7 +58,20 @@ typedef struct ExtraCommands {
     DkMemBlock block;
 } ExtraCommands;
 
+typedef struct {
+    unsigned valid, pair[2];
+    DkViewport viewport;
+    DkRasterizerState raster;
+    DkDepthStencilState depth;
+    DkColorState color;
+    DkBlendState blend;
+    DkColorWriteState mask;
+    DkVtxAttribState attributes[16];
+    unsigned attribute_count, stride;
+} RecordedState;
+
 struct NativeGpu {
+    RecordedState recorded;
     Game *owner;
     ExtraCommands *extras[FRAME_COUNT];
     unsigned extensions, retired, reclaimed, serial;
@@ -217,6 +231,8 @@ static unsigned sampler_offset(void)
 
 static void bind_target(struct NativeGpu *gpu)
 {
+    gpu->recorded.valid = 0;
+    ++gpu->owner->stats.target_binds;
     DkImageView color, depth;
     dkImageViewDefaults(&color, gpu->target_color);
     if (gpu->target_depth)
@@ -520,6 +536,7 @@ void gpu_clear(Game *game, const D3DRect *rect, unsigned flags, uint32_t color, 
     const DkScissor scissor = scissor_region(game, rect);
     if (!scissor.width || !scissor.height)
         return;
+    gpu->recorded.valid = 0;
     bool partial = scissor.width != area->width || scissor.height != area->height;
     if (partial)
         dkCmdBufSetScissors(commands, 0, &scissor, 1);
@@ -527,6 +544,9 @@ void gpu_clear(Game *game, const D3DRect *rect, unsigned flags, uint32_t color, 
         if (gpu->target_color == &gpu->color) {
             gpu->main_clear_color = color;
             ++gpu->main_color_clears;
+            ++game->stats.back_clears;
+            game->stats.white_clears += (color & 0xffffffu) == 0xffffffu;
+            game->stats.after_clear = 0;
         }
         float rgba[] = {(color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f,
                         (color & 255) / 255.f, (color >> 24) / 255.f};
@@ -700,6 +720,8 @@ bool gpu_present(Game *game)
                 game->presents, gpu->submitted_draws, gpu->vertex_shader_draws,
                 gpu->offscreen_draws, gpu->synchronous_submits, gpu->main_depth_draws,
                 gpu->main_color_clears, gpu->main_clear_color);
+    game->stats.drawn_after_clear += game->stats.after_clear;
+    game->stats.after_clear = 0;
     gpu->submitted_draws = 0;
     gpu->vertex_shader_draws = 0;
     gpu->offscreen_draws = 0;
@@ -798,6 +820,8 @@ static bool upload_texture_level(Game *game, GpuTexture *entry, const Surface *s
     if (!fresh)
         dkCmdBufBarrier(gpu->commands, DkBarrier_Full, 0);
     dkCmdBufCopyBufferToImage(gpu->commands, &buffer, &view, &rect, 0);
+    gpu->recorded.valid = 0;
+    game->stats.mip_copies += level != 0;
     entry->generations[level] = surface->gpu_generation;
     if (compressed)
         gpu->compressed_uploads += bytes;
@@ -1166,7 +1190,16 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     DkGpuAddr address = upload_address + stream_offset;
     DkCmdBuf commands = gpu->commands;
     const DkShader *programs[] = {&gpu->programs[vertex_program], &gpu->programs[fragment_program]};
-    dkCmdBufBindShaders(commands, DkStageFlag_GraphicsMask, programs, 2);
+    RecordedState *last = &gpu->recorded;
+    const unsigned pair[2] = {vertex_program, fragment_program};
+    if (command_changed(&last->valid, FO_PROGRAMS, last->pair, pair, sizeof pair)) {
+        dkCmdBufBindShaders(commands, DkStageFlag_GraphicsMask, programs, 2);
+        ++game->stats.shader_binds;
+    } else {
+        ++game->stats.shader_reuses;
+    }
+    // Buffer addresses and texture contents may change even for identical shaders.
+    // Always emit the resource bindings and all dynamic values.
     dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, upload_address + constants_offset,
                              align_up(pixel_size, DK_UNIFORM_BUF_ALIGNMENT));
     if (native_vertex)
@@ -1193,8 +1226,19 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         };
     }
     const DkVtxBufferState buffer = {.stride = geometry->stride};
-    dkCmdBufBindVtxAttribState(commands, attributes, attribute_count);
-    dkCmdBufBindVtxBufferState(commands, &buffer, 1);
+    size_t layout_bytes = attribute_count * sizeof attributes[0];
+    if (!(last->valid & FO_LAYOUT) || last->stride != geometry->stride ||
+        last->attribute_count != attribute_count || memcmp(last->attributes, attributes, layout_bytes)) {
+        dkCmdBufBindVtxAttribState(commands, attributes, attribute_count);
+        dkCmdBufBindVtxBufferState(commands, &buffer, 1);
+        last->valid |= FO_LAYOUT;
+        last->stride = geometry->stride;
+        last->attribute_count = attribute_count;
+        memcpy(last->attributes, attributes, layout_bytes);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
     dkCmdBufBindVtxBuffer(commands, 0, address, bytes);
 
     bool main_target = gpu->target_color == &gpu->color;
@@ -1206,13 +1250,23 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     const DkViewport viewport = {gpu->target_area.x + game->viewport[0] * sx,
                                  gpu->target_area.y + game->viewport[1] * sy,
                                  game->viewport[2] * sx, game->viewport[3] * sy, near, far};
-    dkCmdBufSetViewports(commands, 0, &viewport, 1);
-    DkRasterizerState rasterizer;
+    if (command_changed(&last->valid, FO_VIEWPORT, &last->viewport, &viewport, sizeof viewport)) {
+        dkCmdBufSetViewports(commands, 0, &viewport, 1);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
+    DkRasterizerState rasterizer = {0};
     dkRasterizerStateDefaults(&rasterizer);
     rasterizer.cullMode = game->raster[22] <= 1 ? DkFace_None : DkFace_Back;
     rasterizer.frontFace = game->raster[22] == 3 ? DkFrontFace_CW : DkFrontFace_CCW;
-    dkCmdBufBindRasterizerState(commands, &rasterizer);
-    DkDepthStencilState depth;
+    if (command_changed(&last->valid, FO_RASTER, &last->raster, &rasterizer, sizeof rasterizer)) {
+        dkCmdBufBindRasterizerState(commands, &rasterizer);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
+    DkDepthStencilState depth = {0};
     dkDepthStencilStateDefaults(&depth);
     depth.depthTestEnable = game->raster[7] != 0;
     depth.depthWriteEnable = depth.depthTestEnable && game->raster[14];
@@ -1235,23 +1289,35 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         dkCmdBufSetStencil(commands, DkFace_FrontAndBack, state[D3D_STENCIL_WRITE_MASK],
                            state[D3D_STENCIL_REF], state[D3D_STENCIL_MASK]);
     }
-    dkCmdBufBindDepthStencilState(commands, &depth);
-    DkColorState color;
+    if (command_changed(&last->valid, FO_DEPTH, &last->depth, &depth, sizeof depth)) {
+        dkCmdBufBindDepthStencilState(commands, &depth);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
+    DkColorState color = {0};
     dkColorStateDefaults(&color);
     dkColorStateSetBlendEnable(&color, 0, game->raster[27] != 0);
     if (game->raster[15] && game->raster[25] >= 1 && game->raster[25] <= 8) {
         color.alphaCompareOp = game->raster[25];
         dkCmdBufSetAlphaRef(commands, (game->raster[24] & 255) / 255.f);
     }
-    dkCmdBufBindColorState(commands, &color);
+    if (command_changed(&last->valid, FO_COLOR, &last->color, &color, sizeof color)) {
+        dkCmdBufBindColorState(commands, &color);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
     if (game->raster[27]) {
-        DkBlendState blend;
+        DkBlendState blend = {0};
         dkBlendStateDefaults(&blend);
         bool separate = game->raster[D3D_SEPARATE_ALPHA_BLEND];
         unsigned src = game->raster[19], dst = game->raster[20];
         unsigned src_alpha = separate ? game->raster[D3D_SRC_BLEND_ALPHA] : src;
         unsigned dst_alpha = separate ? game->raster[D3D_DST_BLEND_ALPHA] : dst;
         unsigned operation = game->raster[D3D_BLEND_OP];
+        if (!gpu->target_alpha && (src == 7 || src == 8 || dst == 7 || dst == 8))
+            ++game->stats.alpha_factors;
         dkBlendStateSetOps(&blend, operation, separate ? game->raster[D3D_BLEND_OP_ALPHA] : operation);
         dkBlendStateSetFactors(&blend, blend_factor(src, false), blend_factor(dst, false),
                                blend_factor(src_alpha, true), blend_factor(dst_alpha, true));
@@ -1260,18 +1326,30 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
             dkCmdBufSetBlendConst(commands, (color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f,
                                  (color & 255) / 255.f, (color >> 24) / 255.f);
         }
-        dkCmdBufBindBlendState(commands, 0, &blend);
+        if (command_changed(&last->valid, FO_BLEND, &last->blend, &blend, sizeof blend)) {
+            dkCmdBufBindBlendState(commands, 0, &blend);
+            ++game->stats.state_binds;
+        } else {
+            ++game->stats.state_reuses;
+        }
     }
-    DkColorWriteState mask;
+    DkColorWriteState mask = {0};
     dkColorWriteStateDefaults(&mask);
     unsigned channels = gpu->target_alpha ? DkColorMask_RGBA : DkColorMask_RGB;
     dkColorWriteStateSetMask(&mask, 0, game->raster[D3D_COLOR_WRITE_ENABLE] & channels);
-    dkCmdBufBindColorWriteState(commands, &mask);
+    if (command_changed(&last->valid, FO_MASK, &last->mask, &mask, sizeof mask)) {
+        dkCmdBufBindColorWriteState(commands, &mask);
+        ++game->stats.state_binds;
+    } else {
+        ++game->stats.state_reuses;
+    }
     bool scissored = game->raster[D3D_SCISSOR_TEST] != 0;
     if (scissored) {
         const DkScissor scissor = scissor_region(game, &game->scissor);
-        if (!scissor.width || !scissor.height)
+        if (!scissor.width || !scissor.height) {
+            ++game->stats.scissor_empty;
             return true;
+        }
         dkCmdBufSetScissors(commands, 0, &scissor, 1);
     }
     if (index_bytes) {
@@ -1294,6 +1372,10 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
         }
 #endif
     }
+    if (native_vertex) {
+        game->stats.geometry_hits += reuse;
+        game->stats.geometry_misses += !reuse;
+    }
     if (reuse)
         gpu->reused_geometry_bytes += bytes + index_bytes;
     else
@@ -1301,6 +1383,8 @@ bool gpu_draw(Game *game, const GpuGeometry *geometry,
     unsigned expanded = geometry->primitive == DkPrimitive_Triangles ? geometry->index_count :
                         (geometry->index_count - 2) * 3;
     gpu->expanded_bytes += expanded * sizeof(GpuVertex);
+    if (main_target)
+        ++game->stats.after_clear;
     ++gpu->submitted_draws;
     gpu->offscreen_draws += !main_target;
     gpu->main_depth_draws += main_target && depth.depthTestEnable;

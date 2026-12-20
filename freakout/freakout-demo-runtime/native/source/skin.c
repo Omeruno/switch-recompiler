@@ -23,13 +23,17 @@ static bool skin_matrices(Game *g, uint32_t renderer)
 {
     float matrices[3][16];
     const uint8_t *raw = renderer ? game_bytes(g, renderer + 0x780, sizeof matrices) : NULL;
-    if (!raw)
+    if (!raw) {
+        ++g->stats.skin_no_renderer;
         return false;
+    }
     memcpy(matrices, raw, sizeof matrices);
     for (unsigned i = 0; i < 3; ++i)
         for (unsigned k = 0; k < 16; ++k)
-            if (!isfinite(matrices[i][k]))
+            if (!isfinite(matrices[i][k])) {
+                ++g->stats.skin_invalid[i];
                 return false;
+            }
 
     // The guest's software path has already posed the mesh in object space.
     // Supply the world transform as the only bone and upload view times projection.
@@ -91,11 +95,20 @@ bool skin_constants(Game *g, void *constants, uint32_t vertex_shader)
         0xe4, 0x66, 0x11, 0xcd, 0x55, 0x2c, 0x09, 0x1a, 0x81, 0x74, 0xa4, 0xb6, 0x7e, 0x2c, 0x66, 0x24,
         0xed, 0x6a, 0x8e, 0x55, 0xdb, 0xc3, 0x40, 0x80, 0x2a, 0x59, 0xe0, 0x8e, 0x6c, 0xbd, 0x71, 0x2c,
     };
-    if (g->software_skin_draw != g->draws + 1 || g->deformed_frame != g->presents || g->stride != 72)
+    if (g->stride != 72)
         return false;
-    if (!program_matches(g, vertex_shader, 1232, expected) ||
-        (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer)))
+    ++g->stats.skin_stride;
+    if (g->software_skin_draw != g->draws + 1 || g->deformed_frame != g->presents) {
+        ++g->stats.skin_no_hook;
         return false;
+    }
+    if (!program_matches(g, vertex_shader, 1232, expected)) {
+        ++g->stats.skin_shader;
+        return false;
+    }
+    if (FO_STEAM_EDITION && !skin_matrices(g, g->skin_renderer))
+        return false;
+    ++g->stats.skin_ok;
     g->software_skin_draw = 0;
 #ifdef FO_STEAM_GPU_TEST
     if (!g->software_skin_updates) {

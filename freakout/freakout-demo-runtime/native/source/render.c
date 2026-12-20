@@ -636,7 +636,7 @@ static void prepare_lighting_without_normals(const Game *g, FixedDraw *draw)
     draw->lit_without_normals = true;
 }
 
-static bool read_vertex(const Game *g, const uint8_t *source, const FixedDraw *material, ClipVertex *out)
+static bool read_vertex(Game *g, const uint8_t *source, const FixedDraw *material, ClipVertex *out)
 {
     float position[] = {0, 0, 0, 1};
     float camera[4] = {0};
@@ -655,8 +655,10 @@ static bool read_vertex(const Game *g, const uint8_t *source, const FixedDraw *m
         memcpy(&reciprocal, source + 12, 4);
         memcpy(&near, &g->viewport[4], 4);
         memcpy(&far, &g->viewport[5], 4);
-        if (!(reciprocal > 0) || !g->viewport[2] || !g->viewport[3] || !(far > near))
+        if (!(reciprocal > 0) || !g->viewport[2] || !g->viewport[3] || !(far > near)) {
+            ++g->stats.bad_rhw;
             return false;
+        }
         position[3] = 1.f / reciprocal;
         position[0] = ((position[0] + 0.5f - g->viewport[0]) * 2.f / g->viewport[2] - 1.f) * position[3];
         position[1] = (1.f - (position[1] + 0.5f - g->viewport[1]) * 2.f / g->viewport[3]) * position[3];
@@ -668,8 +670,10 @@ static bool read_vertex(const Game *g, const uint8_t *source, const FixedDraw *m
         transform(position, g->transforms[3]);
     }
     for (unsigned i = 0; i < 4; ++i) {
-        if (!isfinite(position[i]))
+        if (!isfinite(position[i])) {
+            ++g->stats.bad_xyz;
             return false;
+        }
         out->position[i] = position[i];
         out->tint[i] = (tint >> (i * 8)) & 255;
     }
@@ -686,8 +690,10 @@ static bool read_vertex(const Game *g, const uint8_t *source, const FixedDraw *m
     }
     for (unsigned stage = 0; stage < FO_FIXED_STAGES; ++stage)
         if ((material->samplers & (1u << stage)) &&
-            !fixed_texcoord(g, stage, source, offset + (colored ? 4 : 0), camera, screen, &out->uv[2 * stage]))
+            !fixed_texcoord(g, stage, source, offset + (colored ? 4 : 0), camera, screen, &out->uv[2 * stage])) {
+            ++g->stats.bad_uv;
             return false;
+        }
     return true;
 }
 
@@ -1150,6 +1156,8 @@ bool render_geometry(Game *g, const Buffer *vb, const Buffer *ib)
         clip_triangle(g, &target, &material, programmable ? &shaders : NULL, v);
     }
 #ifdef __SWITCH__
+    if (valid && staged && !draw_count)
+        ++g->stats.no_triangles;
     if (valid && staged && draw_count) {
         const Surface *fixed_textures[16] = {material.textures[0], material.textures[1]};
         const GpuGeometry geometry = {
