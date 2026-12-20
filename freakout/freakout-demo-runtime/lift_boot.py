@@ -566,7 +566,11 @@ def emit(boot, upstream, out, *, standalone=True, close_local_branches=False, na
                 last = index + 1 == len(instructions)
                 if mnemonic in ("ret", "retn"):
                     code.append("    c->eip = rd32(c->esp);")
-                lines = ["guest_cpuid(c);"] if mnemonic == "cpuid" else lifter.translate(ins, set())
+                if not standalone and boot.edition == "steam" and mnemonic in ("fldcw", "fnstcw", "fstcw"):
+                    from native.x87 import translate_control
+                    lines = translate_control(lifter, ins)
+                else:
+                    lines = ["guest_cpuid(c);"] if mnemonic == "cpuid" else lifter.translate(ins, set())
                 for line in lines:
                     if "unimplemented" in line.lower() or "unsupported" in line.lower() or "TODO" in line:
                         skipped.append((ins.address, ins.mnemonic, line))

@@ -1,5 +1,20 @@
 # FreakOut Native Demo 1.1.0
 
+## Steam GPU 0.1.35 · исходники
+
+Заново сгенерируйте Steam-блоки из исходного EXE. В старых блоках адрес операнда FLDCW уже потерян. Используйте PCRecomp 7c07a0b42059b6dc4313d9b4ebded6f7a72db8f3 и чистый каталог generated-steam. Из каталога freakout-demo-runtime выполните команды ниже. Стадия генерации использует эталонный маршрут x86.
+
+```sh
+python native/generate.py "$ASSETS/FreakOut.exe" "$PCRECOMP" "$ASSETS" --edition steam \
+  --steam-static-coverage --steam-menu-script tests/steam-profile-popup-confirm-x86.txt
+python native/generate_gpu.py "$ASSETS" native/generated-steam/gpu_shaders.inc
+python native/profile_blocks.py native/generated-steam
+python native/fast_blocks.py native/generated-steam
+make -C native EDITION=steam STEAM_GPU=1 BUILD=build-steam-gpu-035 TARGET=FreakOutSteamProfile035 -j8
+```
+
+Журнал сохраняется в `switch/FreakOutSteam/diagnostic-gpu-0.1.35.log`. Режимы Y и StepPairs сохранены. Для раздельного сравнения изменений используйте 0.1.34, затем коммит с индексом текстур на тех же блоках 0.1.34, затем 0.1.35 с новой генерацией. Сохраните журнал промежуточного варианта отдельно, поскольку его номер остаётся 0.1.34.
+
 ## Steam GPU 0.1.34 · исходники
 
 На Switch обычный запуск сохраняет Budget, GPU flow и наблюдение за движением без периодической трассировки CALL/RET и замеров каждого импорта. Удержание Y при запуске включает подробный профиль. В 0.1.33 назначение Y было обратным. Журнал пишется в `switch/FreakOutSteam/diagnostic-gpu-0.1.34.log`.

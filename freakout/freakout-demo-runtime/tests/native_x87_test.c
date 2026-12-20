@@ -35,12 +35,30 @@ int main(void)
     CPU cpu = {0};
     unsigned short old;
     __asm__ volatile ("fnstcw %0" : "=m"(old));
+    cpu.fo_control = 0x9001fu;
+    assert(fo_fnstcw(&cpu) == 0x027fu);
+    // Compare control-word readback without issuing arithmetic while unmasked.
+    // Leave the host in its initial state for all subsequent calculations.
+    CPU other = cpu;
+    for (unsigned bits = 0; bits < 2048; ++bits) {
+        uint16_t request = ((bits & 0x7c0u) << 2) | (bits & 0x3fu) | 0x40u, actual;
+        __asm__ volatile ("fnclex; fldcw %1; fnstcw %0; fldcw %2"
+                          : "=m"(actual) : "m"(request), "m"(old) : "memory");
+        cpu.fo_control = 0x01000000u;
+        fo_fldcw(&cpu, request);
+        assert(fo_fnstcw(&cpu) == actual);
+        assert((cpu.fo_control & ~FO_X87_FIELDS) == 0x01000000u);
+    }
+    assert(fo_fnstcw(&other) == 0x027fu);
+    fo_fldcw(&cpu, 0x027fu);
+    assert((cpu.fo_control & FO_X87_FIELDS) == 0x9001fu);
     const double edges[] = { NAN, INFINITY, -INFINITY, 0., -0., .5, -.5, 1.5, 2.5,
         -2.5, 32767.5, -32768.5, 0x1p31, -0x1p31, 0x1p63, -0x1p63, 0x1.fffffffffffffp62 };
     for (unsigned mode = 0; mode < 4; ++mode) {
         unsigned short control = (old & ~0xc00u) | (mode << 10) | 63;
         __asm__ volatile ("fldcw %0" :: "m"(control));
-        cpu.fo_control = mode << 8;
+        fo_fldcw(&cpu, control);
+        assert((cpu.fo_control & FO_X87_RC) == mode << 8);
         for (unsigned j = 0; j < sizeof edges / sizeof *edges; ++j)
             compare(&cpu, edges[j], (j & 1) ? 0 : edges[j]);
         uint64_t bits = 1;
@@ -52,5 +70,5 @@ int main(void)
         }
     }
     __asm__ volatile ("fnclex; fldcw %0" :: "m"(old));
-    puts("x87: 100068 cases passed");
+    puts("x87: 2048 control words and 100068 cases passed");
 }
